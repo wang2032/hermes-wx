@@ -16,19 +16,81 @@ DEFAULTS: dict[str, Any] = {
     "sendapi_token": "",
     "webhook_secret": "123456",
     "debounce_sec": 3.5,
+    "group_debounce_sec": 6.0,
     "min_gap_sec": 30,
     "max_per_hour": 30,
     "default_dm_mode": "draft",
     "default_group_mode": "ignore",
     "ignore_official": True,
     "ignore_system": True,
+    "smart_silence": True,
+    "enable_image_vision": True,
+    "control_chats": ["filehelper"],
+    "enable_remote_control": True,
+    "notify_control_chat": False,
+    "send_mode": "full",
+    "max_message_chars": 1800,
+    "kb": {
+        "backend": "local",
+        "fallback_to_local": True,
+        "default_dm_collections": [],
+        "default_group_collections": [],
+        "chunk_max_chars": 550,
+        "chunk_overlap_chars": 80,
+        "neighbor_window": 1,
+        "embeddings": {
+            "enabled": False,
+            "base_url": "",
+            "api_key": "",
+            "model": "text-embedding-3-small",
+            "timeout_sec": 15
+        },
+        "qmd": {
+            "bin": "qmd",
+            "mode": "query",
+            "collections": [],
+            "timeout_sec": 15,
+        },
+        "lightrag": {
+            "base_url": "http://127.0.0.1:9621",
+            "api_key": "",
+            "mode": "hybrid",
+            "timeout_sec": 20,
+        },
+        "http": {
+            "search_url": "",
+            "ingest_url": "",
+            "headers": {},
+            "timeout_sec": 15,
+        },
+    },
     "brain": {
         "backend": "hermes",
         "hermes_bin": "hermes",
         "hermes_timeout_sec": 60,
+        "hermes_format": "stream-json",
+        "hermes_source": "",
+        "hermes_model": "",
+        "hermes_fallback_models": [],
+        "hermes_provider": "",
+        "hermes_base_url": "",
+        "hermes_api_key": "",
+        "hermes_reasoning": "",
+        "hermes_skills": "",
+        "default_dm_skills": "",
+        "default_group_skills": "",
+        "hermes_max_turns": 0,
+        "hermes_accept_hooks": True,
+        "use_resume": True,
+        "fallback_to_openai": True,
+        "readonly_toolsets": "",
+        "assistant_toolsets": "",
         "openai_base_url": "",
         "openai_api_key": "",
         "openai_model": "",
+        "vision_base_url": "",
+        "vision_api_key": "",
+        "vision_model": "",
         "system_prompt": (
             "你是主人的微信智能助手 Hermes-WX。请结合知识库检索结果与对话上下文，"
             "给出简洁、自然、靠谱的中文回复；不确定时直说需确认，不要编造事实。"
@@ -82,6 +144,8 @@ def load_config() -> dict[str, Any]:
         cfg["webhook_secret"] = os.environ["WXR_WEBHOOK_SECRET"]
     if os.environ.get("HERMES_WX_BACKEND"):
         cfg["brain"]["backend"] = os.environ["HERMES_WX_BACKEND"]
+    if os.environ.get("HERMES_WX_KB_BACKEND"):
+        cfg["kb"]["backend"] = os.environ["HERMES_WX_KB_BACKEND"]
     return cfg
 
 

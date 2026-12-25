@@ -54,8 +54,22 @@ class WeChatClient:
     def send_text(self, chat: str, text: str, via: str = "core", dry: bool = False) -> dict[str, Any]:
         return self._req("POST", "/api/send", body={"chat": chat, "text": text, "via": via, "dry": dry})
 
-    def recent_messages(self, chat: str, limit: int = 12) -> dict[str, Any]:
+    def recent_messages(self, chat: str, limit: int = 15) -> dict[str, Any]:
         return self._req("GET", "/api/messages", query={"chat": chat, "limit": limit})
+
+    def decode_media(
+        self,
+        md5: str = "",
+        path: str = "",
+        kind: str = "image",
+        return_b64: bool = True,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {"kind": kind, "return_b64": bool(return_b64)}
+        if md5:
+            body["md5"] = md5
+        if path:
+            body["path"] = path
+        return self._req("POST", "/api/media/decode", body=body)
 
     def friends(self, kind: str = "all", q: str = "", limit: int = 100) -> dict[str, Any]:
         return self._req("GET", "/api/friends", query={"kind": kind, "q": q, "detail": 1, "limit": limit})

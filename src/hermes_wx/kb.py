@@ -1,143 +1,136 @@
-"""Local Knowledge Base (Markdown/TXT/JSON chunking + Chinese/English hybrid BM25-style retrieval)."""
+"""Knowledge Base facade (Ingestion pipeline, Hybrid FTS5+Vector RRF, External Adapters, Namespace ACL)."""
 from __future__ import annotations
 
-import math
-import pathlib
-import re
-from collections import Counter
 from typing import Any
 
+from .kb_adapters import create_kb_adapter
+from .kb_adapters.base import SUPPORTED_EXTS, chunk_markdown
+from .kb_adapters.local_adapter import LocalKBAdapter
+from .kb_pipeline.embeddings import EmbeddingClient
+from .kb_pipeline.tokenizer import tokenize as _tokenize
 from .store import Store
 
-SUPPORTED_EXTS = {".md", ".markdown", ".txt", ".json", ".csv"}
+__all__ = [
+    "SUPPORTED_EXTS",
+    "chunk_markdown",
+    "_tokenize",
+    "ingest_path",
+    "ingest_inline",
+    "search_kb",
+    "search_with_meta",
+    "list_sources",
+    "delete_source",
+    "reindex_kb",
+    "kb_health",
+]
 
 
-def _tokenize(text: str) -> list[str]:
-    s = (text or "").lower()
-    tokens: list[str] = []
-    # Alphanumeric words
-    tokens.extend(re.findall(r"[a-z0-9_]{2,}", s))
-    # CJK characters + 2-char bigrams for solid Chinese phrase matching
-    for seg in re.findall(r"[\u4e00-\u9fff]+", s):
-        if len(seg) == 1:
-            tokens.append(seg)
-        else:
-            tokens.extend(seg[i : i + 2] for i in range(len(seg) - 1))
-            tokens.extend(list(seg))
-    return tokens
+def ingest_path(
+    store: Store,
+    path_str: str,
+    collection: str = "default",
+    cfg: dict[str, Any] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    kb_cfg = (cfg or {}).get("kb") or {}
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    try:
+        return adapter.ingest_path(path_str, collection=collection, force=force)
+    except NotImplementedError:
+        return LocalKBAdapter(store, kb_cfg=kb_cfg).ingest_path(path_str, collection=collection, force=force)
 
 
-def chunk_markdown(text: str, default_title: str = "", max_chars: int = 550) -> list[tuple[str, str]]:
-    lines = text.splitlines()
-    sections: list[tuple[str, list[str]]] = []
-    cur_title = default_title
-    buf: list[str] = []
-
-    for ln in lines:
-        m = re.match(r"^(#{1,4})\s+(.+?)\s*$", ln)
-        if m:
-            if buf:
-                sections.append((cur_title, buf))
-                buf = []
-            cur_title = m.group(2)
-        else:
-            buf.append(ln)
-    if buf:
-        sections.append((cur_title, buf))
-
-    chunks: list[tuple[str, str]] = []
-    for title, sec_lines in sections:
-        body = "\n".join(sec_lines).strip()
-        if not body:
-            continue
-        paras = re.split(r"\n\s*\n", body)
-        acc = ""
-        for p in paras:
-            p = p.strip()
-            if not p:
-                continue
-            if acc and len(acc) + len(p) + 2 > max_chars:
-                chunks.append((title, acc))
-                acc = p
-            else:
-                acc = (acc + "\n\n" + p) if acc else p
-        if acc:
-            chunks.append((title, acc))
-    if not chunks and text.strip():
-        chunks.append((default_title, text.strip()[:max_chars]))
-    return chunks
+def ingest_inline(
+    store: Store,
+    source_name: str,
+    text: str,
+    title: str = "",
+    collection: str = "default",
+    cfg: dict[str, Any] | None = None,
+    tags: list[str] | None = None,
+    doc_type: str = "markdown",
+    force: bool = False,
+) -> dict[str, Any]:
+    kb_cfg = (cfg or {}).get("kb") or {}
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    try:
+        return adapter.ingest_inline(
+            source_name, text, title=title, collection=collection, tags=tags, doc_type=doc_type, force=force
+        )
+    except NotImplementedError:
+        return LocalKBAdapter(store, kb_cfg=kb_cfg).ingest_inline(
+            source_name, text, title=title, collection=collection, tags=tags, doc_type=doc_type, force=force
+        )
 
 
-def ingest_path(store: Store, path_str: str) -> dict[str, Any]:
-    p = pathlib.Path(path_str).expanduser().resolve()
-    if not p.exists():
-        raise FileNotFoundError(f"路径不存在: {p}")
-
-    files = [p] if p.is_file() else [
-        f for f in sorted(p.rglob("*")) if f.is_file() and f.suffix.lower() in SUPPORTED_EXTS
-    ]
-    total_chunks = 0
-    imported: list[dict[str, Any]] = []
-    for f in files:
-        raw = f.read_text(encoding="utf-8", errors="replace")
-        chunks = chunk_markdown(raw, default_title=f.stem)
-        n = store.replace_kb_source(str(f), chunks)
-        total_chunks += n
-        imported.append({"source": str(f), "chunks": n})
-    return {"files": len(imported), "chunks": total_chunks, "items": imported}
-
-
-def ingest_inline(store: Store, source_name: str, text: str, title: str = "") -> dict[str, Any]:
-    chunks = chunk_markdown(text, default_title=title or source_name)
-    n = store.replace_kb_source(source_name, chunks)
-    return {"source": source_name, "chunks": n}
+def search_with_meta(
+    store: Store,
+    query: str,
+    top_k: int = 4,
+    collections: list[str] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    kb_cfg = (cfg or {}).get("kb") or {}
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    fallback = bool(kb_cfg.get("fallback_to_local", True))
+    try:
+        hits = adapter.search(query, top_k=top_k, collections=collections)
+        backend_label = adapter.health().get("backend") if adapter.name == "local" else adapter.name
+        return {"hits": hits, "backend": backend_label or adapter.name, "error": ""}
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
+        if fallback and adapter.name != "local":
+            local = LocalKBAdapter(store, kb_cfg=kb_cfg)
+            hits = local.search(query, top_k=top_k, collections=collections)
+            return {"hits": hits, "backend": f"{local.health().get('backend')} (fallback)", "error": err}
+        return {"hits": [], "backend": adapter.name, "error": err}
 
 
-def search_kb(store: Store, query: str, top_k: int = 4) -> list[dict[str, Any]]:
-    q_tokens = _tokenize(query)
-    if not q_tokens:
-        return []
-    chunks = store.all_kb_chunks()
-    if not chunks:
-        return []
+def search_kb(
+    store: Store,
+    query: str,
+    top_k: int = 4,
+    collections: list[str] | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    return search_with_meta(store, query, top_k=top_k, collections=collections, cfg=cfg)["hits"]
 
-    doc_tokens = [_tokenize(f"{c['title']} {c['content']}") for c in chunks]
-    N = len(chunks)
-    df: Counter[str] = Counter()
-    for toks in doc_tokens:
-        df.update(set(toks))
 
-    avg_dl = sum(len(t) for t in doc_tokens) / max(1, N)
-    k1, b = 1.4, 0.75
-    scored: list[tuple[float, dict[str, Any]]] = []
-    q_lower = query.strip().lower()
+def list_sources(store: Store, cfg: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    if adapter.name == "local":
+        return adapter.list_sources()
+    ext = adapter.list_sources()
+    return ext if ext else LocalKBAdapter(store).list_sources()
 
-    for c, toks in zip(chunks, doc_tokens):
-        if not toks:
-            continue
-        tf = Counter(toks)
-        dl = len(toks)
-        score = 0.0
-        for qt in set(q_tokens):
-            f = tf.get(qt, 0)
-            if not f:
-                continue
-            idf = math.log(1.0 + (N - df[qt] + 0.5) / (df[qt] + 0.5))
-            score += idf * (f * (k1 + 1.0)) / (f + k1 * (1.0 - b + b * dl / avg_dl))
-        # Exact substring boost
-        if q_lower and q_lower in c["content"].lower():
-            score += 3.0
-        if score > 0:
-            scored.append((round(score, 3), c))
 
-    scored.sort(key=lambda x: -x[0])
-    return [
-        {
-            "id": c["id"],
-            "source": c["source"],
-            "title": c["title"],
-            "score": s,
-            "content": c["content"],
-        }
-        for s, c in scored[: int(top_k)]
-    ]
+def delete_source(
+    store: Store, source: str, collection: str = "", cfg: dict[str, Any] | None = None
+) -> int:
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    deleted = adapter.delete_source(source, collection=collection)
+    if adapter.name != "local":
+        deleted += LocalKBAdapter(store).delete_source(source, collection=collection)
+    return deleted
+
+
+def reindex_kb(store: Store, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    fts_count = store.rebuild_fts()
+    kb_cfg = (cfg or {}).get("kb") or {}
+    embedder = EmbeddingClient(kb_cfg)
+    embedded = 0
+    if embedder.is_ready():
+        missing = [c for c in store.all_kb_chunks() if not c.get("embedding_json")]
+        if missing:
+            vecs = embedder.embed_texts(
+                [f"{c.get('heading_path') or c.get('title') or ''}\n{c.get('content') or ''}" for c in missing]
+            )
+            for c, v in zip(missing, vecs):
+                store.update_chunk_embedding(int(c["id"]), v)
+                embedded += 1
+    return {"ok": True, "fts_indexed": fts_count, "embeddings_updated": embedded}
+
+
+def kb_health(store: Store, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    adapter = create_kb_adapter(cfg, store) if cfg else LocalKBAdapter(store)
+    return adapter.health()

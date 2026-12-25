@@ -1,0 +1,45 @@
+name: wxr_wechat
+label: WeChat (WXR :8779)
+kind: platform
+version: 0.1.0
+description: >
+  Personal macOS WeChat gateway platform adapter for Hermes Agent bridged over
+  wechat-macos-reverse (wxr sendapi :8779). Supports personal DMs, group chats,
+  live SSE inbound events, outbound chunked sending, and cron delivery.
+author: hermes-wx
+requires_hermes: ">=0.22.3"
+provides_tools: []
+provides_hooks: []
+optional_env:
+  - name: WXR_SENDAPI_URL
+    description: "wxr sendapi base URL (default: http://127.0.0.1:8779)"
+    prompt: "wxr sendapi URL"
+    password: false
+  - name: WXR_TOKEN
+    description: "Optional X-WXR-Token for wxr sendapi"
+    prompt: "wxr sendapi token"
+    password: true
+  - name: WXR_DM_POLICY
+    description: "Direct-message policy: pairing, open, allowlist, or disabled (default: pairing)"
+    prompt: "DM policy (pairing|open|allowlist|disabled)"
+    password: false
+  - name: WXR_GROUP_POLICY
+    description: "Group-chat policy: disabled, open, or allowlist (default: disabled)"
+    prompt: "Group policy (disabled|open|allowlist)"
+    password: false
+  - name: WXR_ALLOWED_USERS
+    description: "Comma-separated WeChat wxids allowed to DM"
+    prompt: "Allowed wxids (comma-separated)"
+    password: false
+  - name: WXR_GROUP_ALLOWED_USERS
+    description: "Comma-separated @chatroom IDs allowed when WXR_GROUP_POLICY=allowlist"
+    prompt: "Allowed group IDs (comma-separated)"
+    password: false
+  - name: WXR_ALLOW_ALL_USERS
+    description: "Allow any WeChat user to trigger the bot"
+    prompt: "Allow all users? (true/false)"
+    password: false
+  - name: WXR_HOME_CHANNEL
+    description: "Default WeChat target for cron / notification delivery (e.g. filehelper)"
+    prompt: "Home channel (e.g. filehelper)"
+    password: false

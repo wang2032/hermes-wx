@@ -9,8 +9,19 @@ from typing import Any
 
 from . import brain, config as _cfg, kb
 from .engine import AssistantEngine, verify_signature
+from .kb_pipeline import memory_sync, persona_distill
 
 UI_DIR = pathlib.Path(__file__).resolve().parent / "ui"
+
+
+def _parse_collections_arg(val: Any) -> list[str] | None:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        return [str(x).strip() for x in val if str(x).strip()]
+    if isinstance(val, str):
+        return [x.strip() for x in val.split(",") if x.strip()]
+    return None
 
 
 def make_handler(engine: AssistantEngine):
@@ -18,7 +29,7 @@ def make_handler(engine: AssistantEngine):
     store = engine.store
 
     class Handler(BaseHTTPRequestHandler):
-        server_version = "hermes-wx/0.1"
+        server_version = "hermes-wx/0.2"
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *a):
@@ -67,6 +78,8 @@ def make_handler(engine: AssistantEngine):
                 return self._json({"ok": True, "service": "hermes-wx", "stats": store.stats()})
             if path == "/api/status":
                 wx_health = engine.wx.health()
+                kb_h = kb.kb_health(store, cfg=cfg)
+                kb_cfg = cfg.get("kb") or {}
                 return self._json({
                     "ok": True,
                     "port": cfg.get("port"),
@@ -74,10 +87,14 @@ def make_handler(engine: AssistantEngine):
                     "wechat": wx_health,
                     "hermes_available": brain.hermes_available(cfg),
                     "backend": (cfg.get("brain") or {}).get("backend"),
+                    "kb_backend": kb_cfg.get("backend") or "local",
+                    "kb_health": kb_h,
                     "defaults": {
                         "dm": cfg.get("default_dm_mode"),
                         "group": cfg.get("default_group_mode"),
                         "debounce_sec": cfg.get("debounce_sec"),
+                        "dm_collections": kb_cfg.get("default_dm_collections") or [],
+                        "group_collections": kb_cfg.get("default_group_collections") or [],
                     },
                     "stats": store.stats(),
                 })
@@ -88,13 +105,48 @@ def make_handler(engine: AssistantEngine):
                 })
             if path == "/api/policies":
                 return self._json({"ok": True, "policies": store.list_policies()})
+            if path == "/api/personas":
+                return self._json(persona_distill.list_distilled_personas())
             if path == "/api/events":
                 return self._json({
                     "ok": True,
                     "events": store.recent_events(limit=int(qs.get("limit") or 60), chat=qs.get("chat", "")),
                 })
+            if path == "/api/runs":
+                return self._json({
+                    "ok": True,
+                    "runs": store.list_runs(limit=int(qs.get("limit") or 40), chat=qs.get("chat", "")),
+                })
+            if path == "/api/sessions":
+                return self._json({"ok": True, "sessions": store.list_sessions()})
+            if path == "/api/approvals":
+                return self._json({
+                    "ok": True,
+                    "approvals": store.list_approvals(status=qs.get("status", ""), limit=int(qs.get("limit") or 40)),
+                })
+            if path.startswith("/api/approvals/"):
+                try:
+                    aid = int(path.split("/")[3])
+                except Exception:
+                    return self._json({"ok": False, "error": "bad approval id"}, 400)
+                rec = store.get_approval(aid)
+                return self._json({"ok": True, "approval": rec}, 200) if rec else self._json({"ok": False, "error": "not found"}, 404)
             if path == "/api/kb":
-                return self._json({"ok": True, "sources": store.list_kb_sources()})
+                return self._json({"ok": True, "sources": kb.list_sources(store, cfg=cfg)})
+            if path == "/api/kb/docs":
+                return self._json({
+                    "ok": True,
+                    "documents": store.list_kb_documents(collection=qs.get("collection", "")),
+                })
+            if path == "/api/kb/chunks":
+                return self._json({
+                    "ok": True,
+                    "chunks": store.list_kb_chunks(
+                        doc_id=int(qs.get("doc_id") or 0),
+                        source=qs.get("source", ""),
+                        collection=qs.get("collection", ""),
+                    ),
+                })
             if path == "/api/friends":
                 return self._json(engine.wx.friends(kind=qs.get("kind") or "all", q=qs.get("q") or "", limit=100))
             return self._json({"ok": False, "error": "Not found"}, 404)
@@ -107,11 +159,17 @@ def make_handler(engine: AssistantEngine):
                     return self._json({"ok": False, "error": "missing chat"}, 400)
                 store.delete_policy(chat)
                 return self._json({"ok": True})
+            if path == "/api/sessions":
+                chat = (qs.get("chat") or "").strip()
+                if not chat:
+                    return self._json({"ok": False, "error": "missing chat"}, 400)
+                return self._json({"ok": True, "deleted": store.delete_session(chat)})
             if path == "/api/kb":
                 src = (qs.get("source") or "").strip()
                 if not src:
                     return self._json({"ok": False, "error": "missing source"}, 400)
-                return self._json({"ok": True, "deleted": store.delete_kb_source(src)})
+                col = (qs.get("collection") or "").strip()
+                return self._json({"ok": True, "deleted": kb.delete_source(store, src, collection=col, cfg=cfg)})
             return self._json({"ok": False, "error": "Not found"}, 404)
 
         def do_POST(self):
@@ -139,8 +197,27 @@ def make_handler(engine: AssistantEngine):
                 mode = (body.get("mode") or "draft").strip()
                 if not chat:
                     return self._json({"ok": False, "error": "缺 chat"}, 400)
+                cols = _parse_collections_arg(body.get("kb_collections"))
+                profile = body.get("profile")
+                if profile is not None:
+                    profile = str(profile).strip()
+                skills = body.get("skills") if "skills" in body else None
+                persona_prompt = (
+                    body.get("persona_prompt")
+                    if "persona_prompt" in body
+                    else (body.get("persona") if "persona" in body else None)
+                )
                 try:
-                    p = store.set_policy(chat, mode, chat_name=body.get("chat_name") or "", note=body.get("note") or "")
+                    p = store.set_policy(
+                        chat,
+                        mode,
+                        chat_name=body.get("chat_name") or "",
+                        note=body.get("note") or "",
+                        kb_collections=cols,
+                        profile=profile,
+                        skills=skills,
+                        persona_prompt=persona_prompt,
+                    )
                     return self._json({"ok": True, "policy": p})
                 except ValueError as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
@@ -161,35 +238,115 @@ def make_handler(engine: AssistantEngine):
                 res = engine.reject_draft(did)
                 return self._json(res, 200 if res.get("ok") else 404)
 
+            if path == "/api/approvals":
+                tool_name = (body.get("tool_name") or "").strip()
+                if not tool_name:
+                    return self._json({"ok": False, "error": "缺 tool_name"}, 400)
+                rec = engine.request_tool_approval(
+                    tool_name=tool_name,
+                    args=body.get("args") if isinstance(body.get("args"), dict) else {},
+                    chat=(body.get("chat") or "").strip(),
+                    reason=(body.get("reason") or "").strip(),
+                )
+                return self._json({"ok": True, "approval": rec})
+
+            if path.startswith("/api/approvals/") and (path.endswith("/approve") or path.endswith("/reject")):
+                try:
+                    aid = int(path.split("/")[3])
+                except Exception:
+                    return self._json({"ok": False, "error": "bad approval id"}, 400)
+                res = engine.resolve_tool_approval(
+                    aid, approved=path.endswith("/approve"), note=(body.get("note") or "ui").strip()
+                )
+                return self._json(res, 200 if res.get("ok") else 404)
+
             if path == "/api/kb/ingest":
+                col = (body.get("collection") or "default").strip() or "default"
+                force = bool(body.get("force", False))
                 if body.get("path"):
                     try:
-                        return self._json({"ok": True, **kb.ingest_path(store, body["path"])})
+                        return self._json({"ok": True, **kb.ingest_path(store, body["path"], collection=col, cfg=cfg, force=force)})
                     except Exception as e:
                         return self._json({"ok": False, "error": str(e)}, 400)
                 src = (body.get("source") or "inline.md").strip()
                 txt = body.get("text") or ""
                 if not txt.strip():
                     return self._json({"ok": False, "error": "缺 path 或 text"}, 400)
-                return self._json({"ok": True, **kb.ingest_inline(store, src, txt, title=body.get("title") or src)})
+                tags = body.get("tags") if isinstance(body.get("tags"), list) else None
+                return self._json({
+                    "ok": True,
+                    **kb.ingest_inline(
+                        store, src, txt, title=body.get("title") or src, collection=col, cfg=cfg, tags=tags, force=force
+                    ),
+                })
+
+            if path == "/api/kb/reindex":
+                return self._json(kb.reindex_kb(store, cfg=cfg))
+
+            if path == "/api/kb/sync-chat":
+                chat = (body.get("chat") or "").strip()
+                if not chat:
+                    return self._json({"ok": False, "error": "缺 chat"}, 400)
+                res = memory_sync.sync_chat_memory(
+                    store=store,
+                    cfg=cfg,
+                    wx=engine.wx,
+                    chat=chat,
+                    chat_name=(body.get("chat_name") or "").strip(),
+                    limit=int(body.get("limit") or 40),
+                    collection=(body.get("collection") or "memory").strip() or "memory",
+                    use_llm=bool(body.get("use_llm", True)),
+                )
+                return self._json(res, 200 if res.get("ok") else 400)
+
+            if path == "/api/personas/distill":
+                chat = (body.get("chat") or "").strip()
+                if not chat:
+                    return self._json({"ok": False, "error": "缺 chat"}, 400)
+                try:
+                    res = persona_distill.distill_chat_persona(
+                        store=store,
+                        cfg=cfg,
+                        wx=engine.wx,
+                        chat=chat,
+                        chat_name=(body.get("chat_name") or "").strip(),
+                        target=(body.get("target") or "all").strip() or "all",
+                        limit=int(body.get("limit") or 120),
+                        file_path=(body.get("file_path") or "").strip(),
+                        slug=(body.get("slug") or "").strip(),
+                        collection=(body.get("collection") or "").strip(),
+                        write_skill=bool(body.get("write_skill", True)),
+                        bind_policy=bool(body.get("bind_policy", False)),
+                        bind_mode=(body.get("bind_mode") or "draft").strip(),
+                        base_skills=(body.get("base_skills") or "wechat-chat-core").strip(),
+                        use_llm=bool(body.get("use_llm", True)),
+                    )
+                    return self._json(res, 200 if res.get("ok") else 400)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
 
             if path == "/api/kb/search":
                 q = (body.get("q") or "").strip()
                 if not q:
                     return self._json({"ok": False, "error": "缺 q"}, 400)
-                return self._json({"ok": True, "hits": kb.search_kb(store, q, top_k=int(body.get("top_k") or 4))})
+                cols = _parse_collections_arg(body.get("collections"))
+                res = kb.search_with_meta(store, q, top_k=int(body.get("top_k") or 4), collections=cols, cfg=cfg)
+                return self._json({"ok": True, **res})
 
             if path == "/api/simulate":
                 chat = (body.get("chat") or "filehelper").strip()
                 text = (body.get("text") or "").strip()
                 if not text:
                     return self._json({"ok": False, "error": "缺 text"}, 400)
-                draft = engine._process_turn({
-                    "chat": chat,
-                    "chat_name": body.get("chat_name") or chat,
-                    "sender_name": body.get("sender_name") or chat,
-                    "texts": [text],
-                })
+                draft = engine._process_turn(
+                    {
+                        "chat": chat,
+                        "chat_name": body.get("chat_name") or chat,
+                        "sender_name": body.get("sender_name") or chat,
+                        "texts": [text],
+                    },
+                    force_dry=True,
+                )
                 return self._json({"ok": True, "result": draft})
 
             if path == "/api/bind-webhook":
@@ -210,8 +367,12 @@ def serve(cfg: dict[str, Any] | None = None, bind_webhook: bool = False):
     port = int(c.get("port", 9000))
     srv = ThreadingHTTPServer((host, port), make_handler(engine))
     srv.daemon_threads = True
+    kb_backend = (c.get("kb") or {}).get("backend") or "local"
     print(f"hermes-wx → http://{host}:{port}  (webhook: /wechat-hook, sendapi: {c.get('sendapi_url')})", flush=True)
-    print(f"brain backend: {(c.get('brain') or {}).get('backend')}  (hermes_bin_found={brain.hermes_available(c)})", flush=True)
+    print(
+        f"brain: {(c.get('brain') or {}).get('backend')} (hermes={brain.hermes_available(c)})  |  kb: {kb_backend}",
+        flush=True,
+    )
     if bind_webhook:
         r = engine.wx.bind_webhook(f"http://{host}:{port}/wechat-hook", secret=c.get("webhook_secret") or "")
         print("bind webhook:", "OK" if r.get("ok") else r, flush=True)
