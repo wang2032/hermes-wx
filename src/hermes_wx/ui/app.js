@@ -1606,8 +1606,8 @@ function bindPolicies() {
       const personaEl = document.getElementById("pol-persona");
       if (kind === "banter") {
         colsEl.value = "memes";
-        skillsEl.value = "wechat-chat-core,wechat-humor-banter";
-        if (!personaEl.value.trim()) personaEl.value = "熟人闲聊群：口语短句为主，氛围轻松时适当接梗吐槽，不抢戏。";
+        skillsEl.value = "wechat-chat-core,wechat-witty-soul,wechat-wolong-banter";
+        if (!personaEl.value.trim()) personaEl.value = "熟人闲聊群：口语短句为主，爱打比方接梗吐槽，不抢戏。";
       } else if (kind === "social_eq") {
         colsEl.value = "default,social_eq";
         skillsEl.value = "wechat-chat-core,wechat-social-eq";
