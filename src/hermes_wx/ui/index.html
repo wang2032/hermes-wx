@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hermes-WX · 智能微信助手管理台</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo">HW</span>
+        <div>
+          <div class="title">Hermes-WX <span class="badge">:9000</span></div>
+          <div class="sub">Hermes Harness · 知识库 RAG · 微信自动回复中枢</div>
+        </div>
+      </div>
+
+      <nav class="tabs">
+        <button class="tab active" data-tab="drafts">审批草稿箱</button>
+        <button class="tab" data-tab="kb">知识库</button>
+        <button class="tab" data-tab="policies">会话策略</button>
+        <button class="tab" data-tab="events">消息轨迹</button>
+      </nav>
+
+      <div class="right">
+        <span class="pill" id="pill-wx">探测 :8779…</span>
+        <span class="pill" id="pill-brain">Hermes —</span>
+        <button class="btn primary sm" id="btn-bind">绑定 :8779 Webhook</button>
+      </div>
+    </header>
+
+    <main id="main" class="main"></main>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

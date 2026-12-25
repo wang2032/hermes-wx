@@ -1,0 +1,4 @@
+#!/usr/bin/env sh
+set -eu
+ROOT=$(cd "$(dirname "$0")" && pwd)
+PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m hermes_wx.cli "$@"

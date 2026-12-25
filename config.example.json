@@ -1,0 +1,23 @@
+{
+  "host": "127.0.0.1",
+  "port": 9000,
+  "sendapi_url": "http://127.0.0.1:8779",
+  "sendapi_token": "",
+  "webhook_secret": "123456",
+  "debounce_sec": 3.5,
+  "min_gap_sec": 30,
+  "max_per_hour": 30,
+  "default_dm_mode": "draft",
+  "default_group_mode": "ignore",
+  "ignore_official": true,
+  "ignore_system": true,
+  "brain": {
+    "backend": "hermes",
+    "hermes_bin": "hermes",
+    "hermes_timeout_sec": 60,
+    "openai_base_url": "",
+    "openai_api_key": "",
+    "openai_model": "",
+    "system_prompt": "你是主人的微信智能助手 Hermes-WX。请结合知识库检索结果与对话上下文，给出简洁、自然、靠谱的中文回复；不确定时直说需确认，不要编造事实。"
+  }
+}
