@@ -1,67 +1,45 @@
-# Hermes Harness（智能执行引擎）详细设计与开发清单
+# Hermes Harness（智能执行引擎）基于 `hermes-agent` 的二次开发方案
 
-> 目标：把微信从单纯的「被动聊天窗口」升级为「**双模式 AI 副驾驶**」：既能替你得体回复外部消息，也能把 `filehelper` / 专属控制群变成**远程指挥中心**，由 Hermes 调用各类工具真正帮你把活干完。
-
----
-
-## 1. 双工作模式（Dual Mode）
-
-### 模式 A：对外应答模式（External Auto-Reply / Draft）
-- **适用对象**：好友私聊、工作群（被 `@` 或命中关键词时）。
-- **核心诉求**：**安全、不抢话、语气像你、事实有依据**。
-- **典型流程**：
-  1. 收到消息 → 防抖 3.5s 合并连续短句；
-  2. 检查触发条件（如群聊默认要求 `@我` 或命中规则关键词才唤醒）；
-  3. 检索知识库（限定安全 Namespace）+ 拉取近期上下文 + 加载说话风格 Prompt（可参考 `wxr skill` 提炼的语言风格）；
-  4. 进入 `draft`（默认，推管理台审批）或 `auto`（白名单直接发）。
-
-### 模式 B：主人指令模式（Owner Command & Task Execution）
-- **适用对象**：`filehelper` 或指定的私人工作群 / 自己小号。
-- **核心诉求**：**真的能干活、长程记忆、过程可追踪**。
-- **典型场景**：
-  - 「帮我汇总今天产品群和研发群的未决事项，列成清单」→ 调 WeChat MCP 读历史 → 整理后发回 `filehelper`；
-  - 「查一下知识库里客户 A 上次确认的交付时间，拟一段礼貌催款消息给我确认」→ 检索记忆 → 生成草稿进审批箱；
-  - 「每天晚上 9 点把今天我还没回的私聊整理发我」→ 定时 Cron 任务执行。
+> 核心思路：**直接站在本机已安装的开源 [`NousResearch/hermes-agent`](https://github.com/NousResearch/hermes-agent)（`~/.hermes/`）肩膀上做二次开发**，不重造 Agent 循环、模型路由、Skills、Cron 和 MCP 生态。
 
 ---
 
-## 2. Harness 六大核心组件设计
+## 1. 现状盘点：本机 `hermes-agent` 已有现成底座
 
-### 2.1 消息防抖与会话状态机（Debounce & Turn Manager）
-- **现状（已落地）**：按 `chat` 维护 3.5 秒滑动定时器，合并同会话连续消息（[engine.py](../src/hermes_wx/engine.py)）。
-- **待增强**：
-  - 支持「**被打断重算**」：如果 Hermes 正在思考草稿的过程中对方又补发了一句关键信息，标记旧推理作废并在新消息合并后重新生成；
-  - 支持非文本消息占位感知（图片 / 语音 / 文件 / 卡片消息解析标题后一起拼入上下文，而非直接丢弃）。
+检查本机 `~/.hermes/` 后，可以直接复用的成熟能力包括：
+1. **核心 Agent 循环与多模型路由**：`hermes chat`（支持 `--oneshot`、`--resume <session_id>`、`--format stream-json`、`-t TOOLSETS`、`-s SKILLS`、多 Provider 与 Fallback）。
+2. **Gateway 平台插件规范**（见 `~/.hermes/hermes-agent/gateway/platforms/ADDING_A_PLATFORM.md` 与官方示例 `~/.hermes/plugins/weixin/`）：
+   - 官方 `weixin` 插件走的是腾讯 `iLink Bot API`（受限于官方 Bot 权限，无法读取个人历史消息、无法直接管理微信好友/群/朋友圈）。
+   - 而我们的 `wechat-macos-reverse`（`:8779` + `wxr mcp`）拥有完整的个人微信客户端读写与协议能力——因此存在**两条互补的二开路线**。
+3. **内置生态能力**：`hermes cron`（定时任务）、`hermes gateway`、Skills 体系、以及 MCP Client 挂载能力。
 
-### 2.2 Hermes 运行时桥接与会话持久化（Session & MCP Bridge）
-- **现状（已落地）**：通过 `hermes chat --oneshot` 执行单轮推理（[brain.py](../src/hermes_wx/brain.py)）。
-- **待升级**：
-  1. **Per-Chat 持久化 Session**：在 SQLite 维护 `chat -> hermes_session_id` 映射，调用 `hermes chat --resume <session_id> --oneshot`，让同一会话或主人指令模式拥有连续多轮推理记忆，支持「重置会话 / `/reset`」指令；
-  2. **挂载 WeChat MCP（`wxr mcp`）**：区分两套 Hermes 配置文件或 `--profile`：
-     - 对外应答跑 `readonly` Profile（只允许查消息/查群公告，**禁止模型自己在推理过程中擅自乱发消息或建群**，最终发消息统一由 Harness 审批流决定）；
-     - 主人指令跑 `assistant` / `full` Profile + 白名单校验，允许 Hermes 主动跨群查询、汇总、干活；
-  3. **流式进度与轨迹捕获**：用 `--format stream-json` 解析 Hermes 的工具调用轨迹（调了哪个 MCP、查了哪份知识库、耗时多少），写入 `runs` 表供管理台可视化审计。
+---
 
-### 2.3 规则引擎与触发条件（Policy & Trigger Rules）
-每条 `policy` 扩展为完整的规则对象：
-- `mode`：`ignore` | `draft` | `auto`
-- `trigger`：`all`（所有消息）| `at_me`（群内被 `@`）| `keywords`（命中关键词列表）
-- `kb_namespaces`：允许检索的知识库作用域列表
-- `persona_style`：回复风格预设（如 `商务礼貌`、`简短直接`、`内部协作`）
-- `quiet_hours`：免打扰时段（如 `23:00-08:30` 自动降级为 `draft`，不半夜自动发消息）
-- `rate_limit`：`min_gap_sec` 与 `max_per_hour` 熔断保护
+## 2. 两条基于 `hermes-agent` 的二次开发路线
 
-### 2.4 审批与人类在环（Human-in-the-Loop）
-- **草稿二次编辑与重写**：管理台审批页支持「直接发送」、「编辑后发送」、「让 Hermes 按提示重写（如：再委婉一点 / 缩短到 20 字）」、「拒绝并记录原因」。
-- **高危动作二次确认**：当主人指令触发敏感工具（如群发多个人、修改群公告、发朋友圈、删本地文件）时，Harness 拦截并生成 `tool_approval` 工单，经确认后再放行执行。
-- **微信端快速审批**：支持将待审批草稿摘要推送到 `filehelper`（附带编号 `#12`），主人在手机微信回复 `批准 12` 或 `跳过 12` 即可远程完成审批。
+### 路线 1（当前主线，推荐渐进演进）：`hermes-wx` 中枢编排 + 调用 `hermes` CLI/Gateway
+- **架构**：`hermes-wx`（`:9000`）作为独立控制面，负责微信特有的**防抖聚合、限流熔断、`ignore/draft/auto` 分级审批 UI**；推理与干活阶段通过子进程或本地 API 调用 `hermes`。
+- **优势**：哪怕只用 `hermes chat --resume --format stream-json`，也能立刻拥有独立的「草稿审批台 UI」和极其严格的微信防封风控，不会因为 `hermes` 升级插件 API 而受损。
 
-### 2.5 主动任务与定时调度（Proactive Scheduler）
-- **每日待办与未回提醒**：定时扫描 `:8779` `/api/chats` 与最近消息，找出未回私聊和群内 `@我` 事项，推送摘要到 `filehelper`；
-- **周期巡检**：定时同步新消息进动态记忆库、刷新通讯录缓存。
+### 路线 2（深度融合形态）：开发 `hermes-agent` 的 `wxr-wechat` Gateway Platform Plugin
+- **架构**：仿照 `~/.hermes/plugins/weixin/`（实现 `BasePlatformAdapter` + `ctx.register_platform`），写一个安装进 `~/.hermes/plugins/wxr_wechat/` 的 Hermes 官方规范插件：
+  - **入站**：在插件内订阅 `:8779` SSE `/api/events?mode=sync`（或收 `:9000` 转发来的防抖后事件），转换为 Hermes 标准 `MessageEvent`；
+  - **出站**：覆写 `send()` 直接调 `:8779` `POST /api/send`；
+  - **风控复用**：直接复用 `hermes-agent` 自带的 `OwnAccessPolicyMixin`、`MessageDeduplicator` 与 `gateway` 权限审批。
+- **优势**：一次接入即可直接用 `hermes gateway`、统一 Session、统一 Cron `deliver=wxr_wechat` 和 Hermes 全部现有 Skills。
 
-### 2.6 与底层 `:8779` 通道的联动扩展（待 `:8779` 侧配合）
-- 当 `wechat-macos-reverse` 后续补齐以下能力后，Harness 可直接接入：
-  - **多模态读懂图片/语音**：调用 `:8779` 媒体解码接口把图片转给多模态 Hermes（`--image`），或语音转文字后再回复；
-  - **引用回复与群 `@人`**：发送回复时带上 `quote_svr_id` 和 `at_wxids`，群聊回复更精准；
-  - **通道健康告警**：监听 `:8779` 心跳/掉线事件，微信掉线时第一时间通过系统通知提醒主人重新扫码。
+---
+
+## 3. 基于 `hermes-agent` 的重点二开模块清单
+
+1. **Per-Chat 会话映射与 `--resume` 持久化**
+   - 在 `hermes_wx` SQLite 中新增 `sessions` 表（`chat -> hermes_session_id`），每次调用 `hermes chat --resume <sid> --format stream-json`，保留上下文并解析工具调用轨迹存入 `runs` 表。
+2. **双 Profile 工具权限隔离（复用 `wxr mcp`）**
+   - **对外回复模式**：只给 Hermes 挂载 `wxr mcp --profile readonly` + 开源 KB MCP（如 `qmd mcp`）。**严禁模型直接调发送工具**，生成的文本统一回流到 `hermes-wx` 决定进 `draft` 审批箱还是 `auto` 发出。
+   - **主人指令模式**（`filehelper` / 专属控制群）：挂载 `wxr mcp --profile assistant` + 外部干活工具（日历、文档、脚本、浏览器），让 Hermes 在微信里直接替你查群、整理文档、跨系统干活。
+3. **微信端远程审批与快捷指令**
+   - 待审批草稿同步推摘要到 `filehelper`（带编号 `#12`）；主人在手机回 `批准 12` / `改 12: 新文案` / `/reset` 即可远程控制 Harness。
+4. **高危工具审批闸门（Tool Approval Gate）**
+   - 对接 Hermes 工具回调或包装层：凡涉及「群发消息、踢人/建群、发朋友圈、删除本地文件」动作，先挂起写入 `:9000` 审批队列，主人确认后再放行。
+5. **非文本消息预处理**
+   - 联动 `wechat-macos-reverse` 后续的媒体解码能力，把图片本地路径直接通过 `hermes chat --image <path>` 喂给多模态模型。

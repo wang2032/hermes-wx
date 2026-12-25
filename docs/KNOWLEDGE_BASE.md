@@ -1,62 +1,41 @@
-# Knowledge Base（知识库）详细设计与开发清单
+# Knowledge Base（知识库）基于开源项目的二次开发方案
 
-> 目标：让 Hermes 在回答微信消息或执行任务时，拥有**准确、可溯源、按对象隔离**的长期知识与对话记忆，避免大模型“靠猜”或跨场景泄密。
-
----
-
-## 1. 两类知识源设计
-
-### 1.1 静态业务与个人知识库（Static Docs）
-- **输入格式规划**：
-  - 已支持：`.md` / `.markdown` / `.txt` / `.json` / `.csv`（[kb.py](../src/hermes_wx/kb.py)）。
-  - 待扩展：`.pdf`（文本提取）、`.docx`、网页 URL 抓取、本地知识库目录（如 SiYuan / Obsidian）增量监听同步。
-- **元数据字段设计**：
-  - `namespace`：作用域命名空间（如 `public`、`work`、`private`、`chat:<wxid>`），**用于严格隔离不同联系人可见的知识范围**。
-  - `tags`：业务标签（如 `报价`、`日程`、`FAQ`、`SOP`）。
-  - `content_hash`：文件 SHA-256，增量同步时未变更文档自动跳过，避免重复切片。
-
-### 1.2 动态微信记忆库（Dynamic Chat Memory）
-- **数据来源**：通过 `:8779` 的 `/api/chats`、`/api/messages`、`/api/friends` 或定期同步微信历史记录。
-- **要沉淀的三类记忆**：
-  1. **联系人画像卡（Contact Profile）**：备注、关系定位（同事 / 客户 / 家人 / 球友）、沟通偏好（正式 / 简短 / 忌讳点）、所在关键群。
-  2. **长期事实与约定（Episodic Facts）**：例如「跟张三约了周六下午 3 点在天空球馆」、「项目 X 的上线截止日是下周三」，带时间戳和原文出处 `new_msg_id`。
-  3. **会话滚动摘要（Rolling Summary）**：每个活跃会话保留最近 N 天的压缩摘要，避免每次推理都要塞入几百条原始流水。
+> 核心思路：**底层文档解析、向量存储、RRF 混合重排与知识图谱全部交给成熟开源项目**；`hermes-wx` 只负责**「选型适配器 + 作用域隔离（Namespace）+ 微信动态记忆喂料 + 溯源展示」**。
 
 ---
 
-## 2. 切片（Chunking）与索引架构
+## 1. 推荐开源知识库底座选型对比
 
-### 2.1 智能切片规范
-- **标题路径保留**：按 Markdown `# ~ ####` 切分时，把父级标题面包屑（如 `产品手册 > 售后政策 > 退换货时效`）拼接到切片头部，防止切片脱离语境失效。
-- **结构完整性**：不强行截断 Markdown 表格、代码块与列表项；单块控制在 `350 ~ 600` 字符，相邻块保留 `60 ~ 80` 字符重叠窗口。
+| 开源项目 | 定位与核心能力 | 对接方式 | 推荐场景 |
+|---|---|---|---|
+| **[`tobi/qmd`](https://github.com/tobi/qmd)**（⭐ Mac 本地首选） | 单文件 SQLite（`FTS5` + `sqlite-vec`）混合检索引擎，内置 Query 扩展、BM25+向量 RRF 融合与本地 LLM 重排 | 原生 `qmd mcp`（`stdio` / `--http`）或 CLI | 个人 Markdown 笔记（思源/Obsidian）、FAQ、日常文档，**零 Docker 极轻量** |
+| **[`HKUDS/LightRAG`](https://github.com/HKUDS/LightRAG)** | 实体-关系**知识图谱 + 向量**双层检索（支持 `local`/`global`/`hybrid`/`mix` 模式），增量更新图谱 | `lightrag-server` FastAPI + `lightrag-mcp` | 客户/项目/人物关系复杂的长程聊天记忆与跨文档关联推理 |
+| **[`Mintplex-Labs/anything-llm`](https://github.com/Mintplex-Labs/anything-llm)** | 桌面端/Docker 一体化 RAG，自带美观 UI、Workspace 多空间隔离与 PDF/Word 解析 | 内置 MCP Server + REST API | 想直接用现成桌面 UI 拖拽传文件、按客户建 Workspace |
+| **[`infiniflow/ragflow`](https://github.com/infiniflow/ragflow)** | DeepDoc 高精度版面/复杂表格/扫描件 PDF 解析 + 精确原文引用 | REST API / MCP | 大量合同、报价单、带复杂表格的 PDF 说明书场景 |
 
-### 2.2 混合检索引擎演进
-| 阶段 | 检索方式 | 特点与适用场景 |
-|---|---|---|
-| **v0.1（已实现）** | 纯本地 BM25 + 中文二元切片 + 子串精确加权 | 零外部依赖，毫秒级响应，适合千条以内切片 |
-| **v0.2（规划）** | SQLite `FTS5` + Query 改写（结合最近 3 轮对话补全指代词） | 解决「那周六呢？」这类缺主语的短问句检索不到的问题 |
-| **v0.3（规划）** | **Hybrid RAG（BM25 + Embedding 向量相似度 + RRF 融合排序）** | 支持同义词与语义匹配（如「多少钱」命中「费用标准」） |
+> **建议组合**：个人与日常开发先用 **`qmd`**（或直接把 `SiYuanWorkspace` 导出目录喂给 `qmd`）+ 本项目内置轻量 BM25 作冷启动兜底；需要复杂人脉与项目关系网时再叠加 **`LightRAG`**。
 
 ---
 
-## 3. 作用域隔离与防泄密（关键安全设计）
+## 2. 基于开源底座的二次开发重点（4 件事）
 
-微信场景下最危险的事故是**把 A 客户的报价或私人日记答给了 B 联系人**。知识库必须支持：
+### 2.1 统一知识库适配器（`KBAdapter`）
+在当前 [kb.py](../src/hermes_wx/kb.py) 基础上抽象一层标准检索接口，配置 `kb.backend` 即可无缝切换：
+- `local`：当前内置的零依赖 SQLite BM25（开箱即用，无外部依赖时兜底）；
+- `qmd`：直接调用 `qmd query --json` 或连 `qmd mcp --http`（按 `collection` 参数隔离命名空间）；
+- `lightrag`：调用 `http://127.0.0.1:9621/query` 与 `/documents/text`（支持增量把微信摘要写入图谱）；
+- `http_generic`：通用 RAG HTTP 接口（方便对接 AnythingLLM / RAGFlow / Dify）。
 
-1. **命名空间白名单绑定**：
-   - 每个 `policy` 会话规则可配置 `kb_namespaces: ["public", "work"]`；
-   - 未显式授权的陌生人/群聊默认**只允许检索 `public` 命名空间**；
-   - 只有 `filehelper` 或主人自己的管理会话才允许检索 `private` 全量记忆。
-2. **检索溯源展示（UI + 草稿表）**：
-   - 每条生成的草稿必须保留 `kb_refs`（命中文档名、切片标题、匹配分数、原文预览），在管理台审批页直接高亮展示，方便主人一眼核对「AI 依据哪份资料写的这句话」。
+### 2.2 微信场景刚需二开：Namespace 防串台隔离
+开源知识库默认多为「单人全库检索」，直接接微信容易**把内部报价/私人笔记发给外部客户**。二次开发必须在调用层强制做作用域映射：
+- 在 `hermes-wx` 的会话策略 `policy` 中维护 `kb_collections` / `kb_namespaces`（例如：`客户群` → 仅查 `["public", "sales_faq"]`；`filehelper` → 允许查 `["all"]`）。
+- 检索前把允许的 `collection` / `workspace` 白名单显式传给 `qmd` / `AnythingLLM` / `LightRAG` 的隔离参数。
 
----
+### 2.3 微信动态记忆抽取管道（Chat → KB 自动喂料）
+开源 RAG 擅长吞文档，但不懂微信数据结构。由 `hermes-wx` 定期做增量提炼后写入开源 KB：
+1. 定时从 `:8779` 的 `/api/chats`、`/api/messages` 拉取当天新增对话（或直接读 `wechat-macos-reverse` 汇总库）；
+2. 用 Hermes 提炼为结构化 Markdown 记忆文档（如 `memories/contacts/<wxid>.md`、`memories/rooms/<room>.md`），记录**人脉关系、约定时间、待办事项**；
+3. 自动触发 `qmd update` 或 `LightRAG /documents/text` 增量建索引。
 
-## 4. 知识库侧后续待开发功能清单
-
-- [ ] **文档上传与目录热监听**：管理台支持拖拽上传 `.md` / `.txt` / `.pdf`，配置本地文件夹路径后自动 watch 增量入库。
-- [ ] **命名空间（Namespace）与可见性隔离**：`kb_chunks` 增加 `namespace`、`tags`、`file_hash` 字段，检索时强制按会话策略过滤。
-- [ ] **切片浏览器与手动编辑**：在 `:9000` UI 里查看某份文档切成了哪几段、禁用过时片段、测试某个问题的命中排序。
-- [ ] **上下文 Query 改写器**：触发检索前，先结合最近 3 条聊天消息把指代不明的短句重写为完整检索词。
-- [ ] **微信记忆自动提炼任务**：定时扫描当天活跃会话，自动提取待办事项与联系人偏好写入动态记忆表（支持人工审核入库）。
-- [ ] **向量 Embedding 可选后端**：兼容本地 Ollama / OpenAI `/embeddings`，用 SQLite 存向量做混合重排（保持无配置时自动退回本地 BM25）。
+### 2.4 引用溯源回填（Citations → 审批台）
+无论是 `qmd` 还是 `RAGFlow`/`LightRAG` 返回的命中片段与得分，统一标准化存入草稿 `kb_refs`，在 `:9000` 审批台直观高亮来源文件和片段，审核人 1 秒确认 AI 没瞎编。

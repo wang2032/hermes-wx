@@ -1,39 +1,27 @@
-# Hermes-WX 开发排期与路线图（Roadmap）
+# Hermes-WX 二次开发路线图（基于开源底座）
 
-## 总览
+## 阶段总览
 
-| 阶段 | 核心目标 | 关键交付 | 状态 |
-|---|---|---|---|
-| **v0.1 · 最小闭环骨架** | 跑通 `:8779` Webhook → 防抖 → 本地知识库 → Hermes/兜底 → 审批草稿箱 | SQLite 存储、BM25 切片检索、`:9000` 服务与管理台 UI | ✅ 已完成 |
-| **v0.2 · 知识库隔离与 Hermes 会话持久化** | 解决「多对象防串台」与「连续多轮记忆 + 轨迹可视」 | Namespace 隔离、Query 改写、`--resume` 会话映射、`stream-json` 轨迹、PDF 导入 | 🚧 下一步 |
-| **v0.3 · 真·干活助手与远程审批** | 挂载完整工具链 + 微信 `filehelper` 远程审批 + 主动定时调度 | `filehelper` 指令模式、微信快捷指令审批、每日未回巡检 Cron、高危工具审批 | 📋 规划中 |
-| **v0.4 · 向量混合检索与多模态联动** | 提升复杂语义召回率，看懂微信图片/文件/语音 | Embedding + BM25 混合检索、联系人动态记忆抽取、联动 `:8779` 媒体解码 | 📋 规划中 |
+| 阶段 | 聚焦主题 | 依托开源项目 | 核心产出 | 状态 |
+|---|---|---|---|---|
+| **v0.1 · 中枢骨架** | 通道接入 + 防抖 + 审批闭环 | `wechat-macos-reverse` (`:8779`) + `hermes` CLI | `:9000` 服务、SQLite、BM25 兜底、草稿审批 UI | ✅ 已完成 |
+| **v0.2 · 开源 KB 接入 + Hermes 深度桥接** | 替换兜底检索为专业 RAG；打通 Hermes 会话与轨迹 | **`tobi/qmd`**（或 `LightRAG`）+ **`hermes-agent`** | `KBAdapter`（`qmd`/`LightRAG`）+ Namespace 隔离 + `--resume` + `stream-json` 轨迹 | 🚧 下一步 |
+| **v0.3 · `filehelper` 指挥中心 + Hermes 平台插件** | 真正帮干活；可选以原生 Plugin 形式融进 Hermes Gateway | **`hermes-agent` Plugin SDK** + **`wxr mcp`** | 主人指令模式、微信端 `批准 #12` 远程审批、`wxr_wechat` Gateway 插件 | 📋 规划中 |
+| **v0.4 · 图谱记忆 + 多模态闭环** | 长期人脉/约定图谱 + 看图/听语音 | **`LightRAG`** + `:8779` 媒体解码 | 微信聊天记忆自动入图谱、图片 `--image` 传入 Hermes | 📋 规划中 |
 
 ---
 
-## 分阶段详细任务拆解
+## 下一步执行拆解（v0.2 → v0.3）
 
-### v0.2：知识库隔离 + Hermes 会话持久化（近期优先）
-- **知识库侧**
-  1. `kb_chunks` 表增加 `namespace`、`tags`、`file_hash` 字段；检索强制按策略配置的 `kb_namespaces` 过滤。
-  2. 管理台支持查看文档切片详情、手动启停切片、拖拽上传 `.md`/`.txt`/`.pdf`。
-  3. 检索前加入轻量上下文 Query 改写，避免短回复检索失效。
-- **Harness 侧**
-  1. `brain.py` 增加 `sessions` 表映射 `chat -> hermes_session_id`，接入 `hermes chat --resume` 与 `--format stream-json` 工具调用日志采集。
-  2. 规则引擎支持群聊 `trigger: at_me / keywords` 与免打扰时段 `quiet_hours`。
-  3. 审批页增加「AI 重写（指定风格/字数）」按钮。
+### 第一步（v0.2）：接入 `qmd`（知识库）+ 升级 `hermes chat` 调用方式
+1. **知识库二开（`src/hermes_wx/kb_adapters/`）**
+   - 新增 `qmd_adapter.py`：支持把知识目录（如 `knowledge/` 或思源导出的 Markdown）注册为 `qmd collection`，检索时传入策略绑定的 `collection` 白名单实现防串台隔离。
+   - 保留现有内置 BM25 作为无 `qmd` 时的零依赖兜底。
+2. **Harness 二开（`src/hermes_wx/brain.py`）**
+   - 改用 `hermes chat --oneshot --format stream-json --resume <sid>`：记录每个会话的 `hermes_session_id`，解析并展示工具调用过程与 Token 消耗。
+   - 为 `hermes` 挂载 `wxr mcp --profile readonly`（对外应答）和 `assistant`（`filehelper` 主人指令）。
 
-### v0.3：远程指挥中心 + 主动工作流
-- **Harness 侧**
-  1. 把 `filehelper`（或指定控制群）升级为**主人专属控制台**：直接下达多步任务（如「查群记录 + 写总结 + 拟稿发给某人」）。
-  2. 实现微信端快捷回复审批（如在 `filehelper` 回复 `ok #12` / `改 #12: 新文案`）。
-  3. 内置轻量 Cron 调度器：每日定时汇总未回消息与重点群聊动态，推送待处理清单。
-  4. 为 Hermes 挂载可配置的工具集（`wxr mcp` + 日历/文档/脚本工具），加高危操作二次确认闸门。
-
-### v0.4：混合 RAG + 动态微信记忆 + 多模态
-- **知识库侧**
-  1. 定时从 `:8779` `/api/chats` 与 `/api/messages` 增量提取「联系人画像 + 约定事实」写入动态记忆库。
-  2. 支持可选 Embedding 向量索引与 BM25 RRF 融合排序。
-- **跨项目联动（联动 `wechat-macos-reverse`）**
-  1. 消费 `:8779` 解码后的图片/语音/文件，通过 `hermes chat --image` 看懂截图和附件内容。
-  2. 发送回复时支持引用原消息和群内 `@` 特定成员。
+### 第二步（v0.3）：封装 `hermes-agent` Gateway Platform 插件（可选深度集成）
+1. 参考本机 `~/.hermes/plugins/weixin/adapter.py` 与 `ADDING_A_PLATFORM.md`，编写 `wxr_wechat` 平台适配器：
+   - 接入 `:8779` 实时流 / `:9000` 网关，让 `hermes gateway` 与 `hermes cron` 原生支持 `deliver=wxr_wechat`。
+2. 打通主人指令流与手机微信端 `批准 #id` / `拒绝 #id` 远程审批。
