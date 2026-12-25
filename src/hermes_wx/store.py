@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import json
 import pathlib
+import re
 import sqlite3
 import threading
 import time
@@ -183,6 +184,28 @@ class Store:
                     decision_note TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_approvals_status ON tool_approvals(status, id DESC);
+
+                CREATE TABLE IF NOT EXISTS mood_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    day TEXT NOT NULL,
+                    chat TEXT NOT NULL,
+                    chat_name TEXT NOT NULL DEFAULT '',
+                    sender TEXT NOT NULL DEFAULT '',
+                    sender_name TEXT NOT NULL DEFAULT '',
+                    mood TEXT NOT NULL,
+                    intent TEXT NOT NULL DEFAULT '',
+                    valence INTEGER NOT NULL DEFAULT 0,
+                    energy INTEGER NOT NULL DEFAULT 50,
+                    stress INTEGER NOT NULL DEFAULT 0,
+                    warmth INTEGER NOT NULL DEFAULT 50,
+                    signals_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '',
+                    sample_text TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'realtime'
+                );
+                CREATE INDEX IF NOT EXISTS idx_mood_chat_ts ON mood_snapshots(chat, ts DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_mood_day ON mood_snapshots(day DESC, chat);
                 """
             )
             # Safe migrations for pre-existing databases
@@ -196,6 +219,7 @@ class Store:
             self._ensure_column(c, "kb_chunks", "heading_path", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(c, "kb_chunks", "token_count", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(c, "kb_chunks", "embedding_json", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(c, "mood_snapshots", "intent", "TEXT NOT NULL DEFAULT ''")
             c.execute("CREATE INDEX IF NOT EXISTS idx_kb_collection ON kb_chunks(collection)")
             c.execute("CREATE INDEX IF NOT EXISTS idx_kb_doc_id ON kb_chunks(doc_id, chunk_index)")
 
@@ -277,6 +301,92 @@ class Store:
                 ),
             )
             return int(cur.lastrowid)
+
+    def search_events(self, query: str, chat: str = "", limit: int = 30) -> list[dict[str, Any]]:
+        q = (query or "").strip()
+        if not q:
+            return []
+        tokens = [t.strip() for t in re.split(r"[\s,，。？！?!]+", q) if len(t.strip()) >= 1]
+        if not tokens:
+            tokens = [q]
+        # Also extract CJK bigrams for fuzzy Chinese phrase recall (e.g. "谁说过下周出差" -> "下周", "出差")
+        cjk_chunks = re.findall(r"[\u4e00-\u9fff]+", q)
+        stop_q = {"谁说过", "谁说", "说过", "记得", "回忆", "搜索", "查一下", "帮我找", "什么时候", "哪个群", "说过什么"}
+        terms: list[str] = []
+        for tk in tokens:
+            if tk not in stop_q and tk not in terms:
+                terms.append(tk)
+        for seg in cjk_chunks:
+            cleaned = seg
+            for sw in stop_q:
+                cleaned = cleaned.replace(sw, " ")
+            for part in cleaned.split():
+                if len(part) >= 2 and part not in terms:
+                    terms.append(part)
+                if len(part) > 3:
+                    for i in range(len(part) - 1):
+                        bg = part[i : i + 2]
+                        if bg not in terms:
+                            terms.append(bg)
+        if not terms:
+            terms = [q]
+
+        with _LOCK, self._conn() as c:
+            if chat:
+                rows = c.execute(
+                    """
+                    SELECT * FROM events
+                    WHERE chat = ? AND text != '' AND action NOT IN ('webhook-test', 'ignore-official', 'ignore-system')
+                    ORDER BY id DESC LIMIT 600
+                    """,
+                    (chat,),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    """
+                    SELECT * FROM events
+                    WHERE text != '' AND action NOT IN ('webhook-test', 'ignore-official', 'ignore-system')
+                    ORDER BY id DESC LIMIT 1200
+                    """
+                ).fetchall()
+
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for r in rows:
+            d = dict(r)
+            hay = f"{d.get('chat_name') or ''} {d.get('sender_name') or ''} {d.get('text') or ''}".lower()
+            hits = sum(1 for t in terms if t.lower() in hay)
+            if hits > 0:
+                if q.lower() in hay:
+                    hits += 3
+                d["match_score"] = hits
+                scored.append((hits, d))
+        scored.sort(key=lambda x: (x[0], int(x[1].get("ts") or 0), int(x[1].get("id") or 0)), reverse=True)
+        return [d for _, d in scored[: int(limit)]]
+
+    def chat_events_window(self, chat: str = "", days: int = 14, limit: int = 500) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - max(1, int(days)) * 86400
+        with _LOCK, self._conn() as c:
+            if chat:
+                rows = c.execute(
+                    """
+                    SELECT * FROM events
+                    WHERE chat = ? AND ts >= ? AND text != ''
+                      AND action NOT IN ('webhook-test', 'ignore-official', 'ignore-system')
+                    ORDER BY ts ASC, id ASC LIMIT ?
+                    """,
+                    (chat, cutoff, int(limit)),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    """
+                    SELECT * FROM events
+                    WHERE ts >= ? AND text != ''
+                      AND action NOT IN ('webhook-test', 'ignore-official', 'ignore-system')
+                    ORDER BY ts ASC, id ASC LIMIT ?
+                    """,
+                    (cutoff, int(limit)),
+                ).fetchall()
+            return [dict(r) for r in rows]
 
     def recent_events(self, limit: int = 50, chat: str = "") -> list[dict[str, Any]]:
         with _LOCK, self._conn() as c:
@@ -926,6 +1036,7 @@ class Store:
                 "kb_vectors": c.execute("SELECT COUNT(*) FROM kb_chunks WHERE embedding_json != ''").fetchone()[0],
                 "sessions": c.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
                 "runs": c.execute("SELECT COUNT(*) FROM runs").fetchone()[0],
+                "mood_snapshots": c.execute("SELECT COUNT(*) FROM mood_snapshots").fetchone()[0],
             }
 
     # ── High-Risk Tool Approval Gate ────────────────────────────────────
@@ -971,6 +1082,252 @@ class Store:
                     (int(limit),),
                 ).fetchall()
             return [self._decode_approval(r) for r in rows]
+
+    # ── Real-Time & Daily Mood Snapshots ────────────────────────────────
+    @staticmethod
+    def _decode_mood(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        try:
+            sigs = json.loads(d.pop("signals_json", "[]"))
+            d["signals"] = [str(x).strip() for x in sigs if str(x).strip()] if isinstance(sigs, list) else []
+        except Exception:
+            d["signals"] = []
+        return d
+
+    @staticmethod
+    def _apply_mood_decay(item: dict[str, Any], now_ts: int | None = None) -> dict[str, Any]:
+        now = int(now_ts or time.time())
+        age = max(0, now - int(item.get("ts") or now))
+        decay = 0.5 ** (age / 43200.0)  # 12h half-life
+        raw_val = int(item.get("valence") or 0)
+        raw_str = int(item.get("stress") or 0)
+        eff_val = round(raw_val * decay)
+        eff_str = round(12 + (raw_str - 12) * decay)
+        item["effective_valence"] = eff_val
+        item["effective_stress"] = eff_str
+        item["is_alert"] = bool(eff_str >= 50 or eff_val <= -20)
+        item["age_hours"] = round(age / 3600.0, 1)
+        return item
+
+    def has_mood_snapshot(self, chat: str, ts: int, sample_text: str) -> bool:
+        with _LOCK, self._conn() as c:
+            row = c.execute(
+                "SELECT 1 FROM mood_snapshots WHERE chat = ? AND ts = ? AND sample_text = ? LIMIT 1",
+                (chat, int(ts or 0), sample_text),
+            ).fetchone()
+            return bool(row)
+
+    def record_mood_snapshot(
+        self,
+        chat: str,
+        mood: str,
+        valence: int,
+        energy: int,
+        stress: int,
+        warmth: int,
+        chat_name: str = "",
+        sender: str = "",
+        sender_name: str = "",
+        intent: str = "",
+        signals: list[str] | None = None,
+        summary: str = "",
+        sample_text: str = "",
+        source: str = "realtime",
+        ts: int = 0,
+    ) -> dict[str, Any]:
+        import datetime
+
+        eff_ts = int(ts or time.time())
+        day = datetime.datetime.fromtimestamp(eff_ts).strftime("%Y-%m-%d")
+        with _LOCK, self._conn() as c:
+            cur = c.execute(
+                """
+                INSERT INTO mood_snapshots(
+                    ts, day, chat, chat_name, sender, sender_name,
+                    mood, intent, valence, energy, stress, warmth,
+                    signals_json, summary, sample_text, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    eff_ts,
+                    day,
+                    chat,
+                    chat_name,
+                    sender,
+                    sender_name,
+                    mood,
+                    intent,
+                    int(valence),
+                    int(energy),
+                    int(stress),
+                    int(warmth),
+                    json.dumps(signals or [], ensure_ascii=False),
+                    summary,
+                    sample_text,
+                    source,
+                ),
+            )
+            row = c.execute("SELECT * FROM mood_snapshots WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return self._apply_mood_decay(self._decode_mood(row))  # type: ignore[arg-type]
+
+    def latest_mood_for_chat(self, chat: str, sender: str = "") -> dict[str, Any] | None:
+        with _LOCK, self._conn() as c:
+            if sender and sender != chat:
+                row = c.execute(
+                    "SELECT * FROM mood_snapshots WHERE chat = ? AND sender = ? ORDER BY ts DESC, id DESC LIMIT 1",
+                    (chat, sender),
+                ).fetchone()
+                if row:
+                    return self._apply_mood_decay(self._decode_mood(row))
+            row = c.execute(
+                "SELECT * FROM mood_snapshots WHERE chat = ? ORDER BY ts DESC, id DESC LIMIT 1",
+                (chat,),
+            ).fetchone()
+            return self._apply_mood_decay(self._decode_mood(row)) if row else None
+
+    def list_latest_moods(self, day: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        import datetime
+
+        eff_day = day or datetime.datetime.now().strftime("%Y-%m-%d")
+        now_ts = int(time.time())
+        with _LOCK, self._conn() as c:
+            rows = c.execute(
+                """
+                SELECT m.*
+                FROM mood_snapshots m
+                INNER JOIN (
+                    SELECT chat, MAX(id) AS max_id
+                    FROM mood_snapshots
+                    GROUP BY chat
+                ) latest ON m.id = latest.max_id
+                ORDER BY m.ts DESC, m.id DESC
+                LIMIT ?
+                """,
+                (int(limit),),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                item = self._apply_mood_decay(self._decode_mood(r), now_ts=now_ts)
+                day_stats = c.execute(
+                    """
+                    SELECT COUNT(*) AS cnt, ROUND(AVG(valence)) AS avg_val, ROUND(AVG(stress)) AS avg_str
+                    FROM mood_snapshots WHERE chat = ? AND day = ?
+                    """,
+                    (item["chat"], eff_day),
+                ).fetchone()
+                item["today_count"] = int(day_stats["cnt"] or 0) if day_stats else 0
+                item["today_avg_valence"] = int(day_stats["avg_val"] or item["valence"]) if day_stats and day_stats["avg_val"] is not None else item["valence"]
+                item["today_avg_stress"] = int(day_stats["avg_str"] or item["stress"]) if day_stats and day_stats["avg_str"] is not None else item["stress"]
+                if not item.get("chat_name"):
+                    ev = c.execute(
+                        "SELECT chat_name FROM events WHERE chat = ? AND chat_name != '' ORDER BY id DESC LIMIT 1",
+                        (item["chat"],),
+                    ).fetchone()
+                    if ev:
+                        item["chat_name"] = ev["chat_name"]
+                out.append(item)
+            return out
+
+    def list_mood_timeline(self, chat: str = "", days: int = 7, limit: int = 120) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - max(1, int(days)) * 86400
+        with _LOCK, self._conn() as c:
+            if chat:
+                rows = c.execute(
+                    "SELECT * FROM mood_snapshots WHERE chat = ? AND ts >= ? ORDER BY ts DESC, id DESC LIMIT ?",
+                    (chat, cutoff, int(limit)),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    "SELECT * FROM mood_snapshots WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT ?",
+                    (cutoff, int(limit)),
+                ).fetchall()
+            return [self._decode_mood(r) for r in rows]
+
+    def list_daily_mood_series(self, chat: str = "", days: int = 7) -> list[dict[str, Any]]:
+        cutoff = int(time.time()) - max(1, int(days)) * 86400
+        with _LOCK, self._conn() as c:
+            if chat:
+                rows = c.execute(
+                    """
+                    SELECT day,
+                           COUNT(*) AS count,
+                           ROUND(AVG(valence)) AS avg_valence,
+                           ROUND(AVG(energy)) AS avg_energy,
+                           ROUND(AVG(stress)) AS avg_stress,
+                           ROUND(AVG(warmth)) AS avg_warmth
+                    FROM mood_snapshots
+                    WHERE chat = ? AND ts >= ?
+                    GROUP BY day
+                    ORDER BY day ASC
+                    """,
+                    (chat, cutoff),
+                ).fetchall()
+            else:
+                rows = c.execute(
+                    """
+                    SELECT day,
+                           COUNT(*) AS count,
+                           ROUND(AVG(valence)) AS avg_valence,
+                           ROUND(AVG(energy)) AS avg_energy,
+                           ROUND(AVG(stress)) AS avg_stress,
+                           ROUND(AVG(warmth)) AS avg_warmth
+                    FROM mood_snapshots
+                    WHERE ts >= ?
+                    GROUP BY day
+                    ORDER BY day ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+            return [
+                {
+                    "day": r["day"],
+                    "count": int(r["count"] or 0),
+                    "avg_valence": int(r["avg_valence"] or 0),
+                    "avg_energy": int(r["avg_energy"] or 50),
+                    "avg_stress": int(r["avg_stress"] or 0),
+                    "avg_warmth": int(r["avg_warmth"] or 50),
+                }
+                for r in rows
+            ]
+
+    def mood_overview(self, day: str = "") -> dict[str, Any]:
+        import datetime
+
+        eff_day = day or datetime.datetime.now().strftime("%Y-%m-%d")
+        with _LOCK, self._conn() as c:
+            agg = c.execute(
+                """
+                SELECT COUNT(DISTINCT chat) AS active_chats,
+                       COUNT(*) AS snapshots_today,
+                       ROUND(AVG(valence)) AS avg_valence,
+                       ROUND(AVG(stress)) AS avg_stress
+                FROM mood_snapshots
+                WHERE day = ?
+                """,
+                (eff_day,),
+            ).fetchone()
+            alerts = c.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM mood_snapshots m
+                INNER JOIN (
+                    SELECT chat, MAX(id) AS max_id
+                    FROM mood_snapshots
+                    WHERE day = ?
+                    GROUP BY chat
+                ) l ON m.id = l.max_id
+                WHERE m.stress >= 50 OR m.valence <= -20
+                """,
+                (eff_day,),
+            ).fetchone()
+            return {
+                "day": eff_day,
+                "active_chats": int((agg["active_chats"] if agg else 0) or 0),
+                "snapshots_today": int((agg["snapshots_today"] if agg else 0) or 0),
+                "avg_valence": int((agg["avg_valence"] if agg and agg["avg_valence"] is not None else 0)),
+                "avg_stress": int((agg["avg_stress"] if agg and agg["avg_stress"] is not None else 0)),
+                "alert_chats": int((alerts["cnt"] if alerts else 0) or 0),
+            }
 
     def resolve_approval(self, approval_id: int, status: str, note: str = "") -> dict[str, Any] | None:
         if status not in ("approved", "rejected"):

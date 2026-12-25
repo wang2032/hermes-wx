@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from . import brain, kb
+from .kb_pipeline import mood_analyzer, social_digest
 from .store import Store
 from .wechat import WeChatClient
 
@@ -29,6 +30,49 @@ def _extract_image_md5(ev: dict[str, Any]) -> str:
         if m:
             return m.group(1).lower()
     return ""
+
+
+def split_human_bubbles(text: str, max_bubbles: int = 3) -> list[str]:
+    """Split a casual WeChat reply into 1-3 short natural bubbles (like real typing)."""
+    s = (text or "").strip()
+    if not s:
+        return []
+    if len(s) <= 18 and "\n" not in s:
+        return [s]
+
+    raw_lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    parts: list[str] = []
+    for ln in raw_lines:
+        if len(ln) <= 32:
+            parts.append(ln)
+            continue
+        segs = re.split(r"(?<=[。！？!?~～])\s*", ln)
+        buf = ""
+        for seg in segs:
+            seg = seg.strip()
+            if not seg:
+                continue
+            if buf and len(buf) + len(seg) > 36:
+                parts.append(buf)
+                buf = seg
+            else:
+                buf = f"{buf} {seg}".strip() if buf else seg
+        if buf:
+            parts.append(buf)
+
+    if len(parts) > max_bubbles:
+        head = parts[: max_bubbles - 1]
+        tail = "\n".join(parts[max_bubbles - 1 :])
+        parts = head + [tail]
+
+    cleaned: list[str] = []
+    for p in parts:
+        p = p.strip()
+        if p.endswith("。") and len(p) <= 36 and p.count("。") == 1:
+            p = p[:-1].strip()
+        if p:
+            cleaned.append(p)
+    return cleaned or [s]
 
 
 def split_message_chunks(text: str, max_chars: int = 1800) -> list[str]:
@@ -150,13 +194,17 @@ class AssistantEngine:
     def _send_outbound(self, chat: str, text: str, dry: bool = False) -> dict[str, Any]:
         send_mode = (self.cfg.get("send_mode") or "full").strip().lower()
         max_chars = int(self.cfg.get("max_message_chars") or 1800)
-        if send_mode == "chunked" or len(text) > max_chars:
+        if len(text) > max_chars or send_mode == "chunked":
             parts = split_message_chunks(text, max_chars=max_chars)
+        elif send_mode == "human":
+            parts = split_human_bubbles(text, max_bubbles=3)
         else:
             parts = [text]
 
         results = []
         for idx, part in enumerate(parts):
+            if idx > 0 and send_mode == "human" and not dry and self.cfg.get("human_typing_delay", True):
+                time.sleep(min(1.5, 0.35 + len(part) * 0.03))
             res = self.wx.send_text(chat, part, via="core", dry=dry)
             results.append(res)
             if not res.get("ok"):
@@ -255,6 +303,18 @@ class AssistantEngine:
             self.wx.send_text(chat, f"[Hermes-WX] 已重置会话上下文: {target}", via="core", dry=False)
             return f"remote-cmd:reset:{target}"
 
+        if t in ("简报", "今日简报", "/digest", "digest"):
+            dig = social_digest.generate_daily_digest(self.store, self.cfg, days=1, use_llm=True)
+            self.wx.send_text(chat, dig["brief_markdown"][:1600], via="core", dry=False)
+            return "remote-cmd:digest"
+
+        m_rec = re.match(r"^(?:谁说过|回忆|搜索聊天)\s*[:：]?\s*(.+)$", t, re.IGNORECASE)
+        if m_rec:
+            q = m_rec.group(1).strip()
+            rec = social_digest.answer_recall_query(self.store, self.cfg, q, use_llm=True)
+            self.wx.send_text(chat, f"[Hermes-WX 回忆]\n{rec['answer'][:1500]}", via="core", dry=False)
+            return f"remote-cmd:recall:{q[:24]}"
+
         return None
 
     def ingest_webhook(self, ev: dict[str, Any], event_header: str = "message") -> dict[str, Any]:
@@ -308,6 +368,10 @@ class AssistantEngine:
 
         mode = self.resolve_mode(chat, sender=sender)
         self.store.record_event(ev, action=f"enqueue:{mode}")
+        try:
+            mood_analyzer.record_realtime_mood(self.store, ev)
+        except Exception:
+            pass
         if mode == "ignore":
             return {"ok": True, "action": "ignored"}
 
@@ -451,6 +515,11 @@ class AssistantEngine:
         profile = self.resolve_profile(chat, sender=sender)
         skills = self.resolve_skills(chat, sender=sender)
         persona_prompt = self.resolve_persona_prompt(chat, sender=sender)
+        mood_hint = (
+            mood_analyzer.build_mood_context_hint(self.store, chat, sender=sender)
+            if self.cfg.get("enable_mood_context", True)
+            else ""
+        )
 
         kb_res = kb.search_with_meta(
             self.store, merged_text, top_k=4, collections=collections, cfg=self.cfg
@@ -480,6 +549,7 @@ class AssistantEngine:
             profile=profile,
             skills=skills,
             persona_prompt=persona_prompt,
+            mood_hint=mood_hint,
         )
         reply_text = (gen.get("text") or "").strip()
         backend = gen.get("backend") or ""

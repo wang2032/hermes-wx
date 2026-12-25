@@ -17,6 +17,27 @@ const state = {
   sessions: [],
   runs: [],
   events: [],
+  moodOverview: null,
+  moodLatest: [],
+  moodTimeline: [],
+  moodDailySeries: [],
+  moodDynamics: null,
+  moodSelectedChat: "",
+  moodSubTab: "bubbles",
+  moodFilter: "all",
+  moodSearch: "",
+  moodLive: true,
+  digestData: null,
+  recallResult: null,
+  recallQuery: "",
+  runSelectedId: 0,
+  runFilter: "all",
+  runSearch: "",
+  eventSelectedId: 0,
+  eventFilter: "all",
+  eventSearch: "",
+  draftFilter: "all",
+  draftSearch: "",
 };
 
 function toast(msg) {
@@ -51,16 +72,19 @@ function updateStatusPills(st) {
 }
 
 async function refreshAll(forceRender = false) {
-  const [st, dr, ap, kb, kdocs, pol, sess, runs, ev] = await Promise.all([
+  const moodChatQ = state.moodSelectedChat ? `&chat=${encodeURIComponent(state.moodSelectedChat)}` : "";
+  const [st, dr, ap, kb, kdocs, pol, sess, runs, ev, moods, dig] = await Promise.all([
     api("/api/status"),
-    api("/api/drafts?limit=40"),
+    api("/api/drafts?limit=50"),
     api("/api/approvals?status=pending&limit=20"),
     api("/api/kb"),
     api("/api/kb/docs"),
     api("/api/policies"),
     api("/api/sessions"),
-    api("/api/runs?limit=30"),
-    api("/api/events?limit=60"),
+    api("/api/runs?limit=60"),
+    api("/api/events?limit=120"),
+    api(`/api/moods?days=7${moodChatQ}`),
+    api("/api/digest?days=3&silent_days=14"),
   ]);
   state.status = st;
   state.drafts = dr.drafts || [];
@@ -71,11 +95,79 @@ async function refreshAll(forceRender = false) {
   state.sessions = sess.sessions || [];
   state.runs = runs.runs || [];
   state.events = ev.events || [];
+  state.moodOverview = moods.overview || null;
+  state.moodLatest = moods.latest || [];
+  state.moodTimeline = moods.timeline || [];
+  state.moodDailySeries = moods.daily_series || [];
+  state.moodDynamics = moods.dynamics || null;
+  if (!state.digestData || !state.digestData.extractor || state.digestData.extractor === "deterministic") {
+    state.digestData = dig;
+  }
+  if (!state.moodSelectedChat && moods.selected_chat) {
+    state.moodSelectedChat = moods.selected_chat;
+  }
 
   updateStatusPills(st);
   if (forceRender || !isUserEditing()) {
     render();
   }
+}
+
+function moodClass(mood) {
+  if (!mood) return "mood-calm";
+  if (mood.includes("开心") || mood.includes("松弛")) return "mood-happy";
+  if (mood.includes("亲近") || mood.includes("热情")) return "mood-warm";
+  if (mood.includes("疲惫") || mood.includes("低落")) return "mood-tired";
+  if (mood.includes("焦虑") || mood.includes("承压")) return "mood-stress";
+  if (mood.includes("烦躁") || mood.includes("冷淡") || mood.includes("敷衍")) return "mood-cold";
+  return "mood-calm";
+}
+
+function renderMoodChart(series) {
+  if (!series || !series.length) {
+    return '<div style="color:var(--dim);font-size:12px;padding:18px 0;text-align:center">暂无多日趋势数据（收到消息后自动累积）</div>';
+  }
+  const W = 420;
+  const H = 140;
+  const padL = 30;
+  const padR = 14;
+  const padT = 14;
+  const padB = 24;
+  const pw = W - padL - padR;
+  const ph = H - padT - padB;
+  const n = series.length;
+  const xAt = (i) => (n === 1 ? padL + pw / 2 : padL + (i / (n - 1)) * pw);
+  const yVal = (v) => padT + ((100 - Math.max(-100, Math.min(100, v))) / 200) * ph; // -100..100
+  const yPct = (p) => padT + ((100 - Math.max(0, Math.min(100, p))) / 100) * ph; // 0..100
+
+  const valPts = series.map((d, i) => `${xAt(i).toFixed(1)},${yVal(d.avg_valence).toFixed(1)}`).join(" ");
+  const strPts = series.map((d, i) => `${xAt(i).toFixed(1)},${yPct(d.avg_stress).toFixed(1)}`).join(" ");
+  const midY = yVal(0).toFixed(1);
+
+  const dotsVal = series
+    .map((d, i) => `<circle cx="${xAt(i).toFixed(1)}" cy="${yVal(d.avg_valence).toFixed(1)}" r="3.5" fill="#4ade80"><title>${esc(d.day)} 情绪均值: ${d.avg_valence} (${d.count}条)</title></circle>`)
+    .join("");
+  const dotsStr = series
+    .map((d, i) => `<circle cx="${xAt(i).toFixed(1)}" cy="${yPct(d.avg_stress).toFixed(1)}" r="3" fill="#fb923c"><title>${esc(d.day)} 压力均值: ${d.avg_stress}</title></circle>`)
+    .join("");
+  const xLabels = series
+    .map((d, i) => `<text x="${xAt(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" fill="#9aa5b8" font-size="10" font-family="monospace">${esc(d.day.slice(5))}</text>`)
+    .join("");
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block">
+      <line x1="${padL}" y1="${midY}" x2="${W - padR}" y2="${midY}" stroke="rgba(255,255,255,0.1)" stroke-dasharray="3,3"/>
+      <text x="4" y="${padT + 8}" fill="#9aa5b8" font-size="9">+100</text>
+      <text x="12" y="${Number(midY) + 3}" fill="#9aa5b8" font-size="9">0</text>
+      <text x="4" y="${H - padB}" fill="#9aa5b8" font-size="9">-100</text>
+      ${n > 1 ? `<polyline fill="none" stroke="#4ade80" stroke-width="2" points="${valPts}"/>` : ""}
+      ${n > 1 ? `<polyline fill="none" stroke="#fb923c" stroke-width="1.8" stroke-dasharray="4,3" points="${strPts}"/>` : ""}
+      ${dotsVal}${dotsStr}${xLabels}
+    </svg>
+    <div style="display:flex;gap:14px;font-size:11px;color:var(--dim);margin-top:4px">
+      <span><span style="color:#4ade80">●</span> 情绪均值 (-100~+100)</span>
+      <span><span style="color:#fb923c">●</span> 压力指数 (0~100)</span>
+    </div>`;
 }
 
 function renderTrace(d) {
@@ -106,9 +198,43 @@ function renderTrace(d) {
 function render() {
   const root = document.getElementById("main");
   if (state.tab === "drafts") {
-    const apprCard = state.approvals.length
-      ? `<div class="card">
-          <div class="card-head"><span>高危动作审批闸门 (${state.approvals.length})</span></div>
+    const allDrafts = state.drafts || [];
+    const pendCnt = allDrafts.filter((d) => d.status === "pending").length;
+    const sentCnt = allDrafts.filter((d) => d.status === "sent" || d.status === "auto_sent").length;
+    const autoCnt = allDrafts.filter((d) => d.status === "auto_sent").length;
+    const rejCnt = allDrafts.filter((d) => d.status === "rejected").length;
+    const apprCnt = (state.approvals || []).length;
+
+    const dKw = (state.draftSearch || "").trim().toLowerCase();
+    const filteredDrafts = allDrafts.filter((d) => {
+      if (state.draftFilter === "pending" && d.status !== "pending") return false;
+      if (state.draftFilter === "sent" && d.status !== "sent" && d.status !== "auto_sent") return false;
+      if (state.draftFilter === "rejected" && d.status !== "rejected") return false;
+      if (dKw) {
+        const hay = `${d.chat_name || ""} ${d.chat || ""} ${d.sender_name || ""} ${d.trigger_text || ""} ${d.reply_text || ""}`.toLowerCase();
+        if (!hay.includes(dKw)) return false;
+      }
+      return true;
+    });
+
+    const splitPreview = (txt) =>
+      String(txt || "")
+        .split(/\n+/)
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .slice(0, 3);
+
+    const statusBadgeHtml = (st) => {
+      if (st === "pending") return '<span class="badge">待审批</span>';
+      if (st === "auto_sent") return '<span class="badge ok">已自动发送</span>';
+      if (st === "sent") return '<span class="badge ok">已批准发送</span>';
+      if (st === "rejected") return '<span class="badge dim">已拒绝</span>';
+      return `<span class="badge warn">${esc(st)}</span>`;
+    };
+
+    const apprCard = apprCnt
+      ? `<div class="card" style="flex:0 0 auto;border-color:rgba(234,179,8,0.4)">
+          <div class="card-head"><span>高危动作审批闸门 (${apprCnt})</span></div>
           <div class="card-body">
             ${state.approvals
               .map(
@@ -126,53 +252,369 @@ function render() {
           </div>
         </div>`
       : "";
+
+    const recentHandled = allDrafts.filter((d) => d.status !== "pending").slice(0, 8);
+
     root.innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">待人工审批</div>
+            <div class="kpi-val" style="color:${pendCnt ? "#38bdf8" : "#4ade80"}">${pendCnt}</div>
+            <div class="kpi-sub">高危动作待放行 ${apprCnt} 项</div>
+          </div>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">累计已发送</div>
+            <div class="kpi-val" style="color:#4ade80">${sentCnt}</div>
+            <div class="kpi-sub">自动直发 ${autoCnt} · 人工批准 ${sentCnt - autoCnt}</div>
+          </div>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">已拒绝 / 拦截</div>
+            <div class="kpi-val">${rejCnt}</div>
+            <div class="kpi-sub">总草稿记录 ${allDrafts.length} 条</div>
+          </div>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">策略路由与风控</div>
+            <div class="kpi-val" style="font-size:15px">${esc(state.status?.defaults?.dm || "draft")} / ${esc(state.status?.defaults?.group || "ignore")}</div>
+            <div class="kpi-sub">私聊默认 / 群聊默认 · 防抖 ${state.status?.defaults?.debounce_sec ?? 3.5}s</div>
+          </div>
+        </div>
+      </div>
+
       <div class="grid-2">
-        <div>
-        ${apprCard}
         <div class="card">
-          <div class="card-head"><span>审批草稿箱 (${state.drafts.length})</span><button class="btn sm" id="btn-ref">刷新</button></div>
+          <div class="card-head">
+            <span><span class="live-dot"></span>审批草稿箱 (${filteredDrafts.length})</span>
+            <div class="row">
+              <input id="draft-q" class="input" style="width:140px;padding:4px 8px;font-size:11.5px" placeholder="搜联系人/内容…" value="${esc(state.draftSearch)}">
+              <button class="btn sm ${state.draftFilter === "all" ? "primary" : ""}" data-draft-filter="all">全部</button>
+              <button class="btn sm ${state.draftFilter === "pending" ? "primary" : ""}" data-draft-filter="pending">待审(${pendCnt})</button>
+              <button class="btn sm ${state.draftFilter === "sent" ? "primary" : ""}" data-draft-filter="sent">已发</button>
+              <button class="btn sm ${state.draftFilter === "rejected" ? "primary" : ""}" data-draft-filter="rejected">已拒</button>
+              <button class="btn sm" id="btn-ref">刷新</button>
+            </div>
+          </div>
           <div class="card-body">
             ${
-              state.drafts.length
-                ? state.drafts
-                    .map(
-                      (d) => `
-                <div class="draft-box">
+              filteredDrafts.length
+                ? filteredDrafts
+                    .map((d) => {
+                      const tr = d.trace || {};
+                      const isPend = d.status === "pending";
+                      const bubbles = splitPreview(d.reply_text);
+                      const timeStr = d.created_at ? new Date(d.created_at * 1000).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+                      return `
+                <div class="draft-card ${isPend ? "pending" : ""}">
                   <div class="meta">
-                    <span>#${d.id} · ${esc(d.chat_name || d.chat)} (${esc(d.sender_name || d.chat)})</span>
-                    <span>${esc(d.status)} · ${esc(d.backend)}</span>
+                    <div class="row" style="gap:6px">
+                      <strong style="color:var(--fg);font-size:12.5px">#${d.id} · ${esc(d.chat_name || d.chat)}</strong>
+                      ${d.sender_name && d.sender_name !== d.chat_name ? `<span>(${esc(d.sender_name)})</span>` : ""}
+                      ${statusBadgeHtml(d.status)}
+                    </div>
+                    <div class="row" style="gap:6px">
+                      ${tr.skills ? `<span class="tag-chip">${esc(tr.skills)}</span>` : ""}
+                      <code>${esc(d.backend || "hermes")}</code>
+                      <span>${esc(timeStr)}</span>
+                    </div>
                   </div>
-                  <div class="quote">${esc(d.trigger_text)}</div>
-                  <textarea class="textarea" data-draft-text="${d.id}">${esc(d.reply_text)}</textarea>
+                  <div class="quote" style="margin-bottom:8px">
+                    <span class="dir-pill dir-in" style="margin-right:6px">来信</span>${esc(d.trigger_text)}
+                  </div>
+                  ${
+                    isPend
+                      ? `<textarea class="textarea" style="min-height:68px" data-draft-text="${d.id}">${esc(d.reply_text)}</textarea>
+                         ${bubbles.length > 1 ? `<div class="bubble-preview"><span>拆条气泡预览：</span>${bubbles.map((b) => `<span class="bubble-chip">${esc(b)}</span>`).join("")}</div>` : ""}`
+                      : `<div class="draft-box" style="margin-bottom:6px;padding:8px 10px;border-color:rgba(34,197,94,0.25)"><span class="dir-pill dir-out" style="margin-right:6px">拟回</span>${esc(d.reply_text)}</div>`
+                  }
                   ${renderTrace(d)}
-                  <div class="row" style="margin-top:8px">
-                    ${
-                      d.status === "pending"
-                        ? `<button class="btn primary sm" data-approve="${d.id}">批准并发送</button>
-                           <button class="btn sm" data-dry="${d.id}">干跑校验</button>
-                           <button class="btn danger sm" data-reject="${d.id}">拒绝</button>`
-                        : `<span style="color:var(--dim);font-size:11px">已处理 (${esc(d.status)})</span>`
-                    }
+                  <div class="row" style="margin-top:8px;justify-content:space-between">
+                    <div class="row">
+                      ${
+                        isPend
+                          ? `<button class="btn primary sm" data-approve="${d.id}">批准并发送</button>
+                             <button class="btn sm" data-dry="${d.id}">干跑校验</button>
+                             <button class="btn danger sm" data-reject="${d.id}">拒绝</button>`
+                          : `<span style="color:var(--dim);font-size:11px">状态：${esc(d.status)}</span>`
+                      }
+                    </div>
+                    <button class="btn sm" data-copy-draft="${esc(d.reply_text)}">复制文案</button>
                   </div>
-                </div>`
-                    )
+                </div>`;
+                    })
                     .join("")
-                : '<div style="color:var(--dim)">暂无草稿。可在右侧用「模拟来信测试」立即体验 Hermes + 知识库生成！</div>'
+                : '<div style="color:var(--dim);padding:18px;text-align:center">暂无符合条件的草稿。可在右侧用「模拟来信调试台」立即体验！</div>'
             }
           </div>
         </div>
-        </div>
-        <div class="card">
-          <div class="card-head"><span>模拟来信测试（干跑，不发真消息）</span></div>
-          <div class="card-body" style="display:flex;flex-direction:column;gap:8px">
-            <input id="sim-chat" class="input" value="filehelper" placeholder="会话 wxid / filehelper">
-            <textarea id="sim-text" class="textarea" placeholder="模拟对方发来的消息，例如：你们周六什么时候有空打羽毛球？"></textarea>
-            <button class="btn primary" id="btn-sim">触发知识库检索 + 生成草稿</button>
+
+        <div style="display:flex;flex-direction:column;gap:14px;min-height:0">
+          ${apprCard}
+          <div class="card" style="flex:0 0 auto">
+            <div class="card-head">
+              <span>模拟来信调试台（干跑不真发）</span>
+              <div class="row">
+                <button class="btn sm" type="button" data-sim-preset="banter">接梗测试</button>
+                <button class="btn sm" type="button" data-sim-preset="eq">高情商测试</button>
+                <button class="btn sm" type="button" data-sim-preset="web">联网测试</button>
+              </div>
+            </div>
+            <div class="card-body" style="display:flex;flex-direction:column;gap:8px">
+              <input id="sim-chat" class="input" value="filehelper" placeholder="会话 wxid / ...@chatroom / filehelper">
+              <textarea id="sim-text" class="textarea" style="min-height:76px" placeholder="模拟对方发来的消息，测试人设、知识库命中与去AI味效果…"></textarea>
+              <button class="btn primary" id="btn-sim">触发检索 + 生成草稿</button>
+            </div>
+          </div>
+
+          <div class="card" style="flex:1;min-height:0;margin-bottom:0;display:flex;flex-direction:column">
+            <div class="card-head"><span>最近处理回执 (${recentHandled.length})</span></div>
+            <div class="card-body" style="flex:1;min-height:0;overflow-y:auto">
+              ${
+                recentHandled.length
+                  ? recentHandled
+                      .map(
+                        (h) => `
+                  <div class="draft-box" style="padding:8px 10px;margin-bottom:8px">
+                    <div class="meta">
+                      <span>#${h.id} · ${esc(h.chat_name || h.chat)}</span>
+                      ${statusBadgeHtml(h.status)}
+                    </div>
+                    <div style="font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">问：${esc(h.trigger_text)}</div>
+                    <div style="font-size:11.5px;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px">回：${esc(h.reply_text)}</div>
+                  </div>`
+                      )
+                      .join("")
+                  : '<div style="color:var(--dim);font-size:12px">暂无已处理的历史草稿回执</div>'
+              }
+            </div>
           </div>
         </div>
       </div>`;
     bindDrafts();
+    return;
+  }
+
+  if (state.tab === "moods") {
+    const ov = state.moodOverview || { day: "", active_chats: 0, snapshots_today: 0, avg_valence: 0, avg_stress: 0, alert_chats: 0 };
+    const kw = (state.moodSearch || "").trim().toLowerCase();
+    const cards = (state.moodLatest || []).filter((m) => {
+      const effAlert = m.is_alert !== undefined ? m.is_alert : (m.stress >= 50 || m.valence <= -20);
+      if (state.moodFilter === "alert" && !effAlert) return false;
+      if (kw) {
+        const hay = `${m.chat_name || ""} ${m.chat || ""} ${m.sender_name || ""} ${m.mood || ""} ${m.intent || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+    const sel = (state.moodLatest || []).find((m) => m.chat === state.moodSelectedChat) || cards[0] || null;
+    const selTitle = sel ? (sel.chat_name || sel.chat) : "未选择会话";
+    const dyn = state.moodDynamics || null;
+    const dig = state.digestData || { followups: [], drift_alerts: [], active_chats: [], brief_markdown: "" };
+
+    let rightBody = "";
+    if (state.moodSubTab === "digest") {
+      rightBody = `
+        <div class="card">
+          <div class="card-head">
+            <span>今日社交简报 (${esc(dig.day || "")})</span>
+            <button class="btn primary sm" id="btn-digest-llm">AI 生成今日简报</button>
+          </div>
+          <div class="card-body">
+            <div class="quote" style="margin-bottom:10px">${esc(dig.brief_markdown || "暂无今日简报数据")}</div>
+            <div style="font-weight:600;font-size:12px;margin:8px 0 6px">待跟进与未回复线索 (${(dig.followups || []).length})</div>
+            ${(dig.followups || []).map((f) => `
+              <div class="draft-box" style="padding:8px 10px">
+                <div class="meta"><span><span class="badge warn">${esc(f.kind)}</span> ${esc(f.chat_name)}</span><span>${f.ts ? new Date(f.ts * 1000).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : ""}</span></div>
+                <div style="font-size:12px">${esc(f.text)}</div>
+              </div>`).join("") || '<div style="font-size:12px;color:var(--dim)">暂无明显未回复询问</div>'}
+            <div style="font-weight:600;font-size:12px;margin:12px 0 6px">久未联系 / 断联预警 (${(dig.drift_alerts || []).length})</div>
+            ${(dig.drift_alerts || []).map((d) => `
+              <div class="draft-box" style="padding:8px 10px">
+                <div class="meta"><span>${esc(d.chat_name)} · 静默 ${d.silent_days} 天</span><span>历史 ${d.total_msgs} 条</span></div>
+                <div style="font-size:11.5px;color:var(--dim);margin-bottom:4px">最近：${esc(d.last_text)}</div>
+                <div style="font-size:11.5px;color:#22d3ee">建议开场白：${esc(d.icebreaker)}</div>
+              </div>`).join("") || '<div style="font-size:12px;color:var(--dim)">近期互动频率良好，暂无断联预警</div>'}
+          </div>
+        </div>`;
+    } else if (state.moodSubTab === "recall") {
+      const rr = state.recallResult;
+      rightBody = `
+        <div class="card">
+          <div class="card-head"><span>问一问聊天记忆（模糊回忆）</span></div>
+          <div class="card-body">
+            <div class="row" style="margin-bottom:10px">
+              <input id="recall-q" class="input" style="flex:1" placeholder="例如：谁说过下周出差？ / 谁找我约饭？" value="${esc(state.recallQuery || "")}">
+              <button class="btn primary" id="btn-recall-go">回忆检索</button>
+            </div>
+            ${rr ? `
+              <div class="quote" style="margin-bottom:10px">${esc(rr.answer || "")}</div>
+              <div style="font-size:11.5px;color:var(--dim);margin-bottom:6px">命中原话证据 (${(rr.hits || []).length})：</div>
+              ${(rr.hits || []).slice(0, 12).map((h) => `
+                <div class="cite-item">
+                  <strong>[${esc(h.ts ? new Date(h.ts * 1000).toLocaleString([], { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "")}] ${esc(h.chat_name || h.chat)} · ${esc(h.mine ? "我" : (h.sender_name || h.sender))}</strong>
+                  <div>${esc(h.text)}</div>
+                </div>`).join("")}
+            ` : '<div style="font-size:12px;color:var(--dim)">输入任何模糊线索（事件、地点、人物、约定），自动搜索全部历史微信对话并给出带时间的答案。</div>'}
+          </div>
+        </div>`;
+    } else {
+      const radarEntries = dyn && dyn.radar ? Object.entries(dyn.radar) : [];
+      rightBody = `
+        <div class="card" style="flex:0 0 auto">
+          <div class="card-head">
+            <span>每日趋势与互动画像：${esc(selTitle)}</span>
+            ${sel ? `<button class="btn primary sm" id="btn-mood-deep" data-deep-chat="${esc(sel.chat)}" data-deep-name="${esc(sel.chat_name || "")}">AI 深度日析</button>` : ""}
+          </div>
+          <div class="card-body">
+            ${renderMoodChart(state.moodDailySeries)}
+            ${dyn && dyn.total_msgs ? `
+              <div style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:11.5px;color:var(--dim);display:flex;gap:12px;flex-wrap:wrap">
+                <span>关系阶段：<strong style="color:var(--fg)">${esc(dyn.relationship_stage)}</strong></span>
+                <span>近14天 ${dyn.total_msgs} 条（我${dyn.mine_msgs}/彼${dyn.other_msgs}）</span>
+                <span>我方发起占比 ${Math.round((dyn.my_init_ratio || 0.5) * 100)}%</span>
+                <span>平均回信：彼 ${dyn.avg_other_reply_min}m / 我 ${dyn.avg_my_reply_min}m</span>
+              </div>
+              <div class="radar-grid">
+                ${radarEntries.map(([k, v]) => `
+                  <div class="meter-item">
+                    <div class="meter-head"><span>${esc(k)}</span><span>${v}</span></div>
+                    <div class="meter-track"><div class="meter-fill" style="width:${v}%;background:#60a5fa"></div></div>
+                  </div>`).join("")}
+              </div>` : ""}
+            ${sel && sel.summary ? `<div class="quote" style="margin-top:10px;margin-bottom:0"><strong>当前建议（${esc(sel.source || "realtime")}）：</strong>\n${esc(sel.summary)}</div>` : ""}
+          </div>
+        </div>
+
+        <div class="card" style="flex:1;min-height:0;margin-bottom:0;display:flex;flex-direction:column">
+          <div class="card-head"><span>仿微信气泡对话流（情绪 + 意图直标）</span></div>
+          <div class="card-body" style="flex:1;min-height:0;overflow-y:auto">
+            <div class="bubble-stream" style="max-height:none">
+              ${dyn && dyn.bubbles && dyn.bubbles.length
+                ? dyn.bubbles.map((b) => `
+                  <div class="bubble-row ${b.mine ? "mine" : "other"}">
+                    <div class="bubble-msg">${esc(b.text)}</div>
+                    <div class="bubble-meta">
+                      <span>${esc(b.ts ? new Date(b.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "")} · ${esc(b.sender)}</span>
+                      ${!b.mine && b.mood ? `<span class="mood-badge ${moodClass(b.mood)}" style="padding:1px 6px;font-size:10px">${esc(b.mood)}${b.intent ? " · " + esc(b.intent) : ""}</span>` : ""}
+                    </div>
+                  </div>`).join("")
+                : state.moodTimeline.map((t) => `
+                  <div class="bubble-row other">
+                    <div class="bubble-msg">${esc(t.sample_text || t.summary)}</div>
+                    <div class="bubble-meta">
+                      <span>${esc(new Date((t.ts || 0) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }))} · ${esc(t.sender_name || t.chat_name || t.chat)}</span>
+                      <span class="mood-badge ${moodClass(t.mood)}" style="padding:1px 6px;font-size:10px">${esc(t.mood)}${t.intent ? " · " + esc(t.intent) : ""}</span>
+                    </div>
+                  </div>`).join("") || '<div style="color:var(--dim)">暂无对话流记录</div>'}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    root.innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">今日活跃观察对象</div>
+          <div class="kpi-val">${ov.active_chats ?? 0}</div>
+          <div class="kpi-sub">日期 ${esc(ov.day || "今日")}</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">待跟进 / 断联提醒</div>
+          <div class="kpi-val">${(dig.followups || []).length} / <span style="color:${(dig.drift_alerts || []).length ? "#facc15" : "#4ade80"}">${(dig.drift_alerts || []).length}</span></div>
+          <div class="kpi-sub">未回复线索 / 静默≥14天</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">今日全局情绪均值</div>
+          <div class="kpi-val" style="color:${(ov.avg_valence ?? 0) >= 15 ? "#4ade80" : ((ov.avg_valence ?? 0) <= -15 ? "#f87171" : "#60a5fa")}">${(ov.avg_valence ?? 0) > 0 ? "+" : ""}${ov.avg_valence ?? 0}</div>
+          <div class="kpi-sub">平均压力指数 ${ov.avg_stress ?? 0}/100</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">承压 / 低落预警（含衰减）</div>
+          <div class="kpi-val" style="color:${(ov.alert_chats ?? 0) > 0 ? "#fb923c" : "#4ade80"}">${ov.alert_chats ?? 0}</div>
+          <div class="kpi-sub">12小时半衰期动态平滑</div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <span>${state.moodLive ? '<span class="live-dot"></span>实时心情与意图雷达' : '心情与意图雷达'} (${cards.length})</span>
+            <div class="row">
+              <input id="mood-q" class="input" style="width:140px;padding:4px 8px;font-size:11.5px" placeholder="搜联系人/情绪/意图…" value="${esc(state.moodSearch)}">
+              <button class="btn sm ${state.moodFilter === "all" ? "primary" : ""}" data-mood-filter="all">全部</button>
+              <button class="btn sm ${state.moodFilter === "alert" ? "primary" : ""}" data-mood-filter="alert">仅预警</button>
+              <button class="btn sm" id="btn-mood-scan">同步历史</button>
+              <button class="btn sm" id="btn-mood-live">${state.moodLive ? "暂停轮询" : "开启实时"}</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="mood-grid">
+              ${cards
+                .map((m) => {
+                  const isSel = sel && m.chat === sel.chat;
+                  const effVal = m.effective_valence !== undefined ? m.effective_valence : m.valence;
+                  const effStr = m.effective_stress !== undefined ? m.effective_stress : m.stress;
+                  const isAlert = m.is_alert !== undefined ? m.is_alert : (effStr >= 50 || effVal <= -20);
+                  const valPct = Math.round(((effVal + 100) / 200) * 100);
+                  const valColor = effVal >= 20 ? "#4ade80" : (effVal <= -20 ? "#f87171" : "#60a5fa");
+                  const tStr = m.ts ? new Date(m.ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+                  return `
+                  <div class="mood-card ${isSel ? "selected" : ""} ${isAlert ? "alert" : ""}" data-mood-chat="${esc(m.chat)}">
+                    <div class="row" style="justify-content:space-between;margin-bottom:4px">
+                      <strong style="font-size:13px">${esc(m.chat_name || m.chat)}</strong>
+                      <span class="mood-badge ${moodClass(m.mood)}">${esc(m.mood)}${m.intent ? ` · ${esc(m.intent)}` : ""}</span>
+                    </div>
+                    <div style="font-size:11px;color:var(--dim);display:flex;justify-content:space-between">
+                      <span>${esc(m.sender_name || (m.chat.endsWith("@chatroom") ? "群聊动态" : "私聊"))}</span>
+                      <span style="font-family:var(--mono)">${esc(tStr)} · 今日${m.today_count ?? 0}条</span>
+                    </div>
+                    <div class="meter-grid">
+                      <div class="meter-item">
+                        <div class="meter-head"><span>情绪(衰减)</span><span>${effVal > 0 ? "+" : ""}${effVal}</span></div>
+                        <div class="meter-track"><div class="meter-fill" style="width:${valPct}%;background:${valColor}"></div></div>
+                      </div>
+                      <div class="meter-item">
+                        <div class="meter-head"><span>压力</span><span>${effStr}</span></div>
+                        <div class="meter-track"><div class="meter-fill" style="width:${effStr}%;background:${effStr >= 50 ? "#fb923c" : "#60a5fa"}"></div></div>
+                      </div>
+                      <div class="meter-item">
+                        <div class="meter-head"><span>精力</span><span>${m.energy}</span></div>
+                        <div class="meter-track"><div class="meter-fill" style="width:${m.energy}%;background:#a78bfa"></div></div>
+                      </div>
+                      <div class="meter-item">
+                        <div class="meter-head"><span>亲近</span><span>${m.warmth}</span></div>
+                        <div class="meter-track"><div class="meter-fill" style="width:${m.warmth}%;background:#22d3ee"></div></div>
+                      </div>
+                    </div>
+                    ${m.sample_text ? `<div style="font-size:11.5px;color:var(--fg);opacity:.85;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:4px">“${esc(m.sample_text)}”</div>` : ""}
+                    <div style="margin-top:4px">${(m.signals || []).map((s) => `<span class="tag-chip">${esc(s)}</span>`).join("")}</div>
+                    ${m.summary ? `<div style="font-size:11px;color:var(--dim);margin-top:6px;line-height:1.4">${esc(m.summary)}</div>` : ""}
+                  </div>`;
+                })
+                .join("") || '<div style="color:var(--dim);padding:16px">暂无情绪快照。收到新微信消息后会自动实时更新，或点击右上角「同步历史」。</div>'}
+            </div>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-direction:column;min-height:0">
+          <div class="card" style="flex:0 0 auto;margin-bottom:10px">
+            <div class="card-head" style="padding:8px 12px">
+              <div class="subtabs">
+                <button class="btn sm ${state.moodSubTab === "bubbles" ? "primary" : ""}" data-mood-sub="bubbles">气泡流与画像</button>
+                <button class="btn sm ${state.moodSubTab === "digest" ? "primary" : ""}" data-mood-sub="digest">今日简报 / 跟进</button>
+                <button class="btn sm ${state.moodSubTab === "recall" ? "primary" : ""}" data-mood-sub="recall">模糊回忆搜索</button>
+              </div>
+            </div>
+          </div>
+          ${rightBody}
+        </div>
+      </div>`;
+    bindMoods();
     return;
   }
 
@@ -404,66 +846,618 @@ function render() {
     return;
   }
 
+  const highlightJson = (obj) => {
+    let raw = typeof obj === "string" ? obj : JSON.stringify(obj ?? {}, null, 2);
+    if (typeof obj === "string") {
+      try {
+        raw = JSON.stringify(JSON.parse(obj), null, 2);
+      } catch {}
+    }
+    return esc(raw)
+      .replace(/^(\s*)&quot;([^&]+)&quot;:/gm, '$1<span class="jk">"$2"</span>:')
+      .replace(/:\s*&quot;([\s\S]*?)&quot;(?=,|\n|$)/g, ': <span class="js">"$1"</span>')
+      .replace(/:\s*(-?\d+(?:\.\d+)?)(?=,|\n|$)/g, ': <span class="jn">$1</span>')
+      .replace(/:\s*(true|false|null)(?=,|\n|$)/g, ': <span class="jb">$1</span>');
+  };
+
   if (state.tab === "runs") {
+    const allRuns = state.runs || [];
+    const okCount = allRuns.filter((r) => !r.error && r.reply_text !== "[NO_REPLY]").length;
+    const silentCount = allRuns.filter((r) => !r.error && r.reply_text === "[NO_REPLY]").length;
+    const errCount = allRuns.filter((r) => Boolean(r.error)).length;
+    const avgMs = allRuns.length ? Math.round(allRuns.reduce((s, r) => s + Number(r.duration_ms || 0), 0) / allRuns.length) : 0;
+    const sortedMs = allRuns.map((r) => Number(r.duration_ms || 0)).sort((a, b) => a - b);
+    const p95Ms = sortedMs.length ? sortedMs[Math.min(sortedMs.length - 1, Math.floor(sortedMs.length * 0.95))] : 0;
+    const totInTok = allRuns.reduce((s, r) => s + Number(r.tokens?.input || 0), 0);
+    const totOutTok = allRuns.reduce((s, r) => s + Number(r.tokens?.output || 0), 0);
+    const totTok = allRuns.reduce((s, r) => s + Number(r.tokens?.total || 0), 0);
+    const maxMs = Math.max(100, ...allRuns.map((r) => Number(r.duration_ms || 0)));
+    const okPct = allRuns.length ? Math.round((okCount / allRuns.length) * 100) : 0;
+    const ringCircum = 2 * Math.PI * 17;
+    const ringDash = ((okPct / 100) * ringCircum).toFixed(1);
+
+    // Build mini sparkline of recent durations
+    const sparkRuns = allRuns.slice(0, 20).reverse();
+    const sparkPts = sparkRuns.length
+      ? sparkRuns
+          .map((r, i) => {
+            const x = sparkRuns.length === 1 ? 35 : (i / (sparkRuns.length - 1)) * 70;
+            const y = 26 - (Number(r.duration_ms || 0) / maxMs) * 22;
+            return `${x.toFixed(1)},${y.toFixed(1)}`;
+          })
+          .join(" ")
+      : "0,24 70,24";
+
+    const kw = (state.runSearch || "").trim().toLowerCase();
+    const filteredRuns = allRuns.filter((r) => {
+      if (state.runFilter === "ok" && (r.error || r.reply_text === "[NO_REPLY]")) return false;
+      if (state.runFilter === "silent" && (r.error || r.reply_text !== "[NO_REPLY]")) return false;
+      if (state.runFilter === "err" && !r.error) return false;
+      if (kw) {
+        const hay = `${r.chat || ""} ${r.backend || ""} ${r.trigger_text || ""} ${r.reply_text || ""}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+    const selRun = filteredRuns.find((r) => r.id === state.runSelectedId) || filteredRuns[0] || null;
+    const linkedDraft = selRun && selRun.draft_id ? (state.drafts || []).find((d) => d.id === selRun.draft_id) : null;
+    const chatNameMap = Object.fromEntries((state.policies || []).map((p) => [p.chat, p.chat_name]).filter(([, n]) => n));
+    const selName = selRun ? (linkedDraft?.chat_name || chatNameMap[selRun.chat] || selRun.chat) : "";
+    const inTokPct = totTok > 0 ? Math.min(100, Math.round((totInTok / totTok) * 100)) : 70;
+
+    // Build 5-step pipeline visualization for selected run
+    const pipeHtml = selRun
+      ? (() => {
+          const isErr = Boolean(selRun.error);
+          const isSilent = !isErr && selRun.reply_text === "[NO_REPLY]";
+          const tcnt = (selRun.tool_calls || []).length;
+          const kbNs = linkedDraft?.trace?.collections?.length ? linkedDraft.trace.collections.join(",") : "default";
+          const skName = linkedDraft?.trace?.skills ? linkedDraft.trace.skills.split(",")[0] : "core";
+          const finalState = isErr ? "warn" : (isSilent ? "dim" : "ok");
+          const finalLabel = isErr ? "Fallback" : (isSilent ? "静默拦截" : (linkedDraft?.status === "auto_sent" ? "自动发出" : "入草稿箱"));
+          return `
+            <div class="pipeline-strip">
+              <div class="pipe-node ok">
+                <div class="pipe-title">1. 防抖聚合</div>
+                <div class="pipe-sub">${esc(selName.slice(0, 10))}</div>
+              </div>
+              <div class="pipe-arrow"></div>
+              <div class="pipe-node active">
+                <div class="pipe-title">2. 策略人设</div>
+                <div class="pipe-sub">${esc(skName)}</div>
+              </div>
+              <div class="pipe-arrow"></div>
+              <div class="pipe-node active">
+                <div class="pipe-title">3. KB 检索</div>
+                <div class="pipe-sub">${esc(kbNs)}</div>
+              </div>
+              <div class="pipe-arrow"></div>
+              <div class="pipe-node ${isErr ? "warn" : "active"}">
+                <div class="pipe-title">4. Hermes 推理</div>
+                <div class="pipe-sub">${tcnt} tools · ${selRun.duration_ms || 0}ms</div>
+              </div>
+              <div class="pipe-arrow"></div>
+              <div class="pipe-node ${finalState}">
+                <div class="pipe-title">5. 出站裁决</div>
+                <div class="pipe-sub">${esc(finalLabel)}</div>
+              </div>
+            </div>`;
+        })()
+      : "";
+
     root.innerHTML = `
-      <div class="card">
-        <div class="card-head"><span>Hermes 执行轨迹 (${state.runs.length})</span><button class="btn sm" id="btn-ref-runs">刷新</button></div>
-        <div class="card-body">
-          <table class="table">
-            <thead><tr><th>时间</th><th>会话</th><th>草稿</th><th>后端</th><th>Session</th><th>工具调用</th><th>Tokens / 耗时</th><th>状态</th></tr></thead>
-            <tbody>
-              ${state.runs
-                .map(
-                  (r) => `
-                <tr>
-                  <td style="font-family:var(--mono);font-size:11px">${new Date((r.created_at || 0) * 1000).toLocaleTimeString()}</td>
-                  <td>${esc(r.chat)}</td>
-                  <td>#${r.draft_id}</td>
-                  <td><code>${esc(r.backend)}</code></td>
-                  <td style="font-family:var(--mono);font-size:11px">${esc((r.session_id || "").slice(0, 12) || "—")}</td>
-                  <td>${(r.tool_calls || []).map((t) => `<code>${esc(t.name)}</code>`).join(" ") || "—"}</td>
-                  <td style="font-family:var(--mono);font-size:11px">${r.tokens?.total ?? 0} / ${r.duration_ms || 0}ms</td>
-                  <td>${r.error ? `<span class="badge warn" title="${esc(r.error)}">fallback</span>` : (r.reply_text === "[NO_REPLY]" ? '<span class="badge">静默跳过</span>' : '<span class="badge ok">ok</span>')}</td>
-                </tr>`
-                )
-                .join("") || '<tr><td colspan="8" style="color:var(--dim)">暂无执行记录</td></tr>'}
-            </tbody>
-          </table>
+      <div class="kpi-grid">
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">总执行次数</div>
+            <div class="kpi-val">${allRuns.length}</div>
+            <div class="kpi-sub">正常 ${okCount} · 静默 ${silentCount} · 异常 ${errCount}</div>
+          </div>
+          <svg width="74" height="30" viewBox="0 0 74 30">
+            <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${sparkPts}"/>
+          </svg>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div>
+            <div class="kpi-label">有效应答占比</div>
+            <div class="kpi-val">${okPct}%</div>
+            <div class="kpi-sub">智能静默省流 ${silentCount} 次</div>
+          </div>
+          <svg class="kpi-ring" viewBox="0 0 44 44">
+            <circle cx="22" cy="22" r="17" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="4"/>
+            <circle cx="22" cy="22" r="17" fill="none" stroke="#22c55e" stroke-width="4" stroke-linecap="round"
+              stroke-dasharray="${ringDash} ${ringCircum.toFixed(1)}" transform="rotate(-90 22 22)"/>
+          </svg>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div style="width:100%">
+            <div class="kpi-label">推理耗时 (Avg / P95)</div>
+            <div class="kpi-val">${avgMs}<span style="font-size:12px;color:var(--dim)">ms</span> <span style="font-size:12px;color:#38bdf8">/ ${p95Ms}ms</span></div>
+            <div class="kpi-sub">含工具调用与会话恢复耗时</div>
+          </div>
+        </div>
+        <div class="kpi-card neon-kpi">
+          <div style="width:100%">
+            <div class="kpi-label">Token 遥测 (In / Out)</div>
+            <div class="kpi-val">${totTok.toLocaleString()}</div>
+            <div class="meter-track" style="margin:5px 0 3px;height:6px">
+              <div style="display:flex;height:100%">
+                <div style="width:${inTokPct}%;background:#38bdf8"></div>
+                <div style="width:${100 - inTokPct}%;background:#a855f7"></div>
+              </div>
+            </div>
+            <div class="kpi-sub">In ${totInTok.toLocaleString()} · Out ${totOutTok.toLocaleString()}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="split-trace">
+        <div class="card">
+          <div class="card-head">
+            <span><span class="live-dot"></span>Hermes 执行遥测链路 (${filteredRuns.length})</span>
+            <div class="row">
+              <input id="run-q" class="input" style="width:140px;padding:4px 8px;font-size:11.5px" placeholder="搜会话/文本/模型…" value="${esc(state.runSearch)}">
+              <button class="btn sm ${state.runFilter === "all" ? "primary" : ""}" data-run-filter="all">全部</button>
+              <button class="btn sm ${state.runFilter === "ok" ? "primary" : ""}" data-run-filter="ok">已回复</button>
+              <button class="btn sm ${state.runFilter === "silent" ? "primary" : ""}" data-run-filter="silent">静默</button>
+              <button class="btn sm ${state.runFilter === "err" ? "primary" : ""}" data-run-filter="err">异常</button>
+              <button class="btn sm" id="btn-ref-runs">刷新</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="trace-list">
+              ${filteredRuns
+                .map((r) => {
+                  const isSel = selRun && selRun.id === r.id;
+                  const dotCls = r.error ? "dot-warn" : (r.reply_text === "[NO_REPLY]" ? "dot-dim" : "dot-ok");
+                  const statusBadge = r.error
+                    ? '<span class="badge warn">fallback</span>'
+                    : (r.reply_text === "[NO_REPLY]" ? '<span class="badge dim">NO_REPLY</span>' : '<span class="badge ok">OK</span>');
+                  const msPct = Math.max(6, Math.min(100, Math.round((Number(r.duration_ms || 0) / maxMs) * 100)));
+                  const rd = r.draft_id ? (state.drafts || []).find((d) => d.id === r.draft_id) : null;
+                  const cname = rd?.chat_name || chatNameMap[r.chat] || r.chat;
+                  return `
+                  <div class="trace-row ${isSel ? "selected" : ""}" data-run-id="${r.id}">
+                    <div class="row" style="justify-content:space-between;margin-bottom:4px">
+                      <div class="row" style="gap:6px">
+                        <span class="status-dot ${dotCls}"></span>
+                        <strong style="font-size:12.5px">${esc(cname)}</strong>
+                        ${r.draft_id ? `<span class="badge">#${r.draft_id}</span>` : ""}
+                        <code>${esc(r.backend || "hermes")}</code>
+                      </div>
+                      <div class="row" style="gap:6px">
+                        <span style="font-family:var(--mono);font-size:11px;color:#38bdf8">${r.duration_ms || 0}ms</span>
+                        <span style="font-family:var(--mono);font-size:11px;color:var(--dim)">${r.tokens?.total ?? 0} tok</span>
+                        ${statusBadge}
+                      </div>
+                    </div>
+                    <div style="font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis">
+                      问: ${esc((r.trigger_text || "").replace(/\s+/g, " "))}
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px;margin-top:6px">
+                      <div class="meter-track" style="flex:1"><div class="meter-fill" style="width:${msPct}%;background:${r.error ? "#eab308" : "linear-gradient(90deg,#06b6d4,#3b82f6)"}"></div></div>
+                      <span style="font-family:var(--mono);font-size:10.5px;color:var(--dim)">${new Date((r.created_at || 0) * 1000).toLocaleTimeString()} · ${(r.tool_calls || []).length} tools</span>
+                    </div>
+                  </div>`;
+                })
+                .join("") || '<div style="color:var(--dim);padding:16px">暂无匹配的执行轨迹</div>'}
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span>全链路追踪检视器 ${selRun ? `#R${selRun.id}` : ""}</span>
+            <div class="row">
+              ${selRun && selRun.session_id ? `<span class="badge" style="font-family:var(--mono)">sid: ${esc(selRun.session_id.slice(0, 14))}</span>` : ""}
+              ${selRun ? `<button class="btn sm" id="btn-copy-run">复制 Trace</button>` : ""}
+            </div>
+          </div>
+          <div class="card-body">
+            ${selRun ? `
+              ${pipeHtml}
+              <div class="step-flow">
+                <div class="step-node">
+                  <div class="step-node-head"><span>1. 入站触发 (Trigger)</span><span>${esc(new Date((selRun.created_at || 0) * 1000).toLocaleString())}</span></div>
+                  <div style="white-space:pre-wrap;font-size:12px">${esc(selRun.trigger_text || "（空）")}</div>
+                </div>
+
+                ${linkedDraft ? `
+                <div class="step-node">
+                  <div class="step-node-head"><span>2. 人设与知识库上下文</span><span>profile=${esc(linkedDraft.trace?.profile || "readonly")}</span></div>
+                  <div style="font-size:11.5px;color:var(--dim);display:flex;gap:6px;flex-wrap:wrap">
+                    ${linkedDraft.trace?.skills ? `<span class="tag-chip">Skills: ${esc(linkedDraft.trace.skills)}</span>` : ""}
+                    ${linkedDraft.trace?.collections?.length ? `<span class="tag-chip">KB: ${esc(linkedDraft.trace.collections.join(","))}</span>` : ""}
+                    ${linkedDraft.trace?.kb_backend ? `<span class="tag-chip">Backend: ${esc(linkedDraft.trace.kb_backend)}</span>` : ""}
+                  </div>
+                  ${linkedDraft.trace?.persona_prompt ? `<div style="font-size:11.5px;color:#22d3ee;margin-top:5px">人设：${esc(linkedDraft.trace.persona_prompt)}</div>` : ""}
+                </div>` : ""}
+
+                <div class="step-node">
+                  <div class="step-node-head"><span>${linkedDraft ? "3" : "2"}. 工具耗时瀑布 (${(selRun.tool_calls || []).length})</span><span>总计 ${selRun.duration_ms || 0} ms</span></div>
+                  ${(selRun.tool_calls || []).length
+                    ? (selRun.tool_calls || []).map((t, idx) => {
+                        const dur = Number(t.duration_ms || 0);
+                        const wPct = Math.max(8, Math.min(100, Math.round((dur / Math.max(1, Number(selRun.duration_ms || 1))) * 100)));
+                        return `
+                      <div style="margin-top:${idx ? 10 : 2}px;border-top:${idx ? "1px solid var(--line)" : "0"};padding-top:${idx ? 8 : 0}px">
+                        <div class="row" style="justify-content:space-between">
+                          <div class="row" style="gap:6px">
+                            <span class="status-dot ${t.is_error ? "dot-err" : "dot-ok"}"></span>
+                            <code>${esc(t.name)}</code>
+                          </div>
+                          <span style="font-family:var(--mono);font-size:10.5px;color:${t.is_error ? "#f87171" : "#38bdf8"}">${dur}ms · ${t.is_error ? "ERR" : "OK"}</span>
+                        </div>
+                        <div class="waterfall-bar-wrap"><div class="waterfall-bar ${t.is_error ? "err" : ""}" style="width:${wPct}%"></div></div>
+                        <div class="code-box json-hl">${highlightJson({ input: t.input || {}, output: String(t.output || "").slice(0, 400) })}</div>
+                      </div>`;
+                      }).join("")
+                    : '<div style="font-size:11.5px;color:var(--dim)">纯对话推理，未触发外部工具调用</div>'}
+                </div>
+
+                <div class="step-node">
+                  <div class="step-node-head">
+                    <span>${linkedDraft ? "4" : "3"}. 最终生成输出</span>
+                    <span>in=${selRun.tokens?.input ?? 0} · out=${selRun.tokens?.output ?? 0} · total=${selRun.tokens?.total ?? 0}</span>
+                  </div>
+                  <div class="quote" style="margin-bottom:0">${esc(selRun.reply_text || "")}</div>
+                </div>
+
+                ${selRun.error ? `
+                <div class="err-note">
+                  <strong>异常 / 降级详情：</strong>
+                  <div style="margin-top:4px;font-family:var(--mono);white-space:pre-wrap">${esc(selRun.error)}</div>
+                </div>` : ""}
+              </div>` : '<div style="color:var(--dim)">点击左侧任意一条执行记录查看拓扑流与工具瀑布。</div>'}
+          </div>
         </div>
       </div>`;
-    document.getElementById("btn-ref-runs")?.addEventListener("click", () => refreshAll(true));
+    bindRuns(selRun);
     return;
   }
 
+  // Events tab (消息轨迹)
+  const cleanEvText = (raw) => {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (/^\s*<(?:sysmsg|revokemsg)\b/i.test(s) || s.slice(0, 80).includes("<sysmsg")) return "[系统通知/拍一拍]";
+    if (s.startsWith("<?xml") || s.startsWith("<msg")) {
+      if (s.includes("<emoji") && !s.includes("<appmsg")) return "[表情包]";
+      if (s.includes("<img")) return "[图片]";
+      const m = s.match(/<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/i);
+      if (m && m[1]) return `[引用/卡片] ${m[1].replace(/\s+/g, " ").trim()}`;
+      return "[富媒体XML]";
+    }
+    return s;
+  };
+  const evActionBadge = (act) => {
+    const a = String(act || "");
+    if (a === "enqueue:auto") return "ok";
+    if (a === "enqueue:draft") return "";
+    if (a.startsWith("remote-cmd")) return "purple";
+    if (a === "webhook-test") return "warn";
+    return "dim";
+  };
+
+  const allEvs = state.events || [];
+  const dmCnt = allEvs.filter((e) => !String(e.chat || "").endsWith("@chatroom")).length;
+  const grpCnt = allEvs.length - dmCnt;
+  const triggeredCnt = allEvs.filter((e) => String(e.action || "").startsWith("enqueue:draft") || String(e.action || "").startsWith("enqueue:auto") || String(e.action || "").startsWith("remote-cmd")).length;
+  const evKw = (state.eventSearch || "").trim().toLowerCase();
+  const filteredEvs = allEvs.filter((e) => {
+    const isGrp = String(e.chat || "").endsWith("@chatroom");
+    const act = String(e.action || "");
+    if (state.eventFilter === "dm" && isGrp) return false;
+    if (state.eventFilter === "group" && !isGrp) return false;
+    if (state.eventFilter === "active" && !(act === "enqueue:draft" || act === "enqueue:auto" || act.startsWith("remote-cmd"))) return false;
+    if (state.eventFilter === "ignored" && (act === "enqueue:draft" || act === "enqueue:auto")) return false;
+    if (evKw) {
+      const hay = `${e.chat_name || ""} ${e.chat || ""} ${e.sender_name || ""} ${e.sender || ""} ${cleanEvText(e.text)} ${act}`.toLowerCase();
+      if (!hay.includes(evKw)) return false;
+    }
+    return true;
+  });
+  const selEv = filteredEvs.find((e) => e.id === state.eventSelectedId) || filteredEvs[0] || null;
+
+  // Build traffic waveform bars (16 buckets across events span)
+  const evTsList = allEvs.map((e) => Number(e.ts || 0)).filter((t) => t > 0);
+  const minEvTs = evTsList.length ? Math.min(...evTsList) : 0;
+  const maxEvTs = evTsList.length ? Math.max(...evTsList) : 1;
+  const buckets = new Array(16).fill(0);
+  if (evTsList.length) {
+    const span = Math.max(60, maxEvTs - minEvTs);
+    evTsList.forEach((t) => {
+      const bi = Math.min(15, Math.floor(((t - minEvTs) / span) * 16));
+      buckets[bi] += 1;
+    });
+  }
+  const maxB = Math.max(1, ...buckets);
+  const waveBars = buckets
+    .map((v, i) => {
+      const h = Math.max(3, Math.round((v / maxB) * 26));
+      const x = i * 5;
+      return `<rect x="${x}" y="${28 - h}" width="3.5" height="${h}" rx="1.5" fill="${v > maxB * 0.6 ? "#38bdf8" : "#3b82f6"}" opacity="${v ? 0.9 : 0.2}"/>`;
+    })
+    .join("");
+
+  // Top active chats heat bars
+  const chatHeatMap = {};
+  allEvs.forEach((e) => {
+    const k = e.chat_name || e.chat || "?";
+    chatHeatMap[k] = (chatHeatMap[k] || 0) + 1;
+  });
+  const topHeat = Object.entries(chatHeatMap).sort((a, b) => b[1] - a[1]).slice(0, 4);
+  const maxHeat = Math.max(1, ...(topHeat.map((x) => x[1])));
+
+  // Packet pipeline state for selected event
+  const evPipeHtml = selEv
+    ? (() => {
+        const act = String(selEv.action || "");
+        const passedGate = !act.includes("ignore-official") && !act.includes("ignore-system") && !act.includes("ignore-mine");
+        const triggeredAi = act === "enqueue:draft" || act === "enqueue:auto" || act.startsWith("remote-cmd");
+        return `
+          <div class="pipeline-strip">
+            <div class="pipe-node ok">
+              <div class="pipe-title">1. :8779 捕获</div>
+              <div class="pipe-sub">newsync</div>
+            </div>
+            <div class="pipe-arrow"></div>
+            <div class="pipe-node ok">
+              <div class="pipe-title">2. HMAC 验签</div>
+              <div class="pipe-sub">去重通过</div>
+            </div>
+            <div class="pipe-arrow"></div>
+            <div class="pipe-node ${passedGate ? "active" : "dim"}">
+              <div class="pipe-title">3. 策略闸门</div>
+              <div class="pipe-sub">${esc(act)}</div>
+            </div>
+            <div class="pipe-arrow"></div>
+            <div class="pipe-node ${triggeredAi ? "ok" : "dim"}">
+              <div class="pipe-title">4. Hermes 路由</div>
+              <div class="pipe-sub">${triggeredAi ? "已入防抖队列" : "仅静默存档"}</div>
+            </div>
+          </div>`;
+      })()
+    : "";
+
   root.innerHTML = `
-    <div class="card">
-      <div class="card-head"><span>最近入站事件 (${state.events.length})</span><button class="btn sm" id="btn-ref-ev">刷新</button></div>
-      <div class="card-body">
-        <table class="table">
-          <thead><tr><th>时间</th><th>会话</th><th>发送者</th><th>类型</th><th>正文</th><th>动作</th></tr></thead>
-          <tbody>
-            ${state.events
-              .map(
-                (e) => `
-              <tr>
-                <td style="font-family:var(--mono);font-size:11px">${new Date((e.ts || 0) * 1000).toLocaleTimeString()}</td>
-                <td>${esc(e.chat_name || e.chat)}</td>
-                <td>${esc(e.sender_name || e.sender)}</td>
-                <td>${esc(e.kind)}</td>
-                <td>${esc((e.text || "").slice(0, 80))}</td>
-                <td><code>${esc(e.action)}</code></td>
-              </tr>`
-              )
-              .join("") || '<tr><td colspan="6" style="color:var(--dim)">暂无记录</td></tr>'}
-          </tbody>
-        </table>
+    <div class="kpi-grid">
+      <div class="kpi-card neon-kpi">
+        <div>
+          <div class="kpi-label">实时脉冲波形 (${allEvs.length} 条)</div>
+          <div class="kpi-val">${dmCnt}<span style="font-size:12px;color:var(--dim)"> 私 / </span>${grpCnt}<span style="font-size:12px;color:var(--dim)"> 群</span></div>
+          <div class="kpi-sub">最近时段入站吞吐分布</div>
+        </div>
+        <svg width="80" height="30" viewBox="0 0 80 30">${waveBars}</svg>
+      </div>
+      <div class="kpi-card neon-kpi">
+        <div>
+          <div class="kpi-label">AI 触发率</div>
+          <div class="kpi-val" style="color:#38bdf8">${allEvs.length ? Math.round((triggeredCnt / allEvs.length) * 100) : 0}%</div>
+          <div class="kpi-sub">触发 ${triggeredCnt} 次 · 静默 ${allEvs.length - triggeredCnt} 次</div>
+        </div>
+      </div>
+      <div class="kpi-card neon-kpi" style="flex-direction:column;align-items:stretch;gap:2px">
+        <div class="kpi-label" style="margin-bottom:0">最活跃会话 Top 3</div>
+        <div class="mini-heat">
+          ${topHeat.slice(0, 3).map(([nm, cnt]) => `
+            <div class="heat-row">
+              <span class="heat-name">${esc(nm)}</span>
+              <div class="heat-bar"><div class="heat-fill" style="width:${Math.round((cnt / maxHeat) * 100)}%"></div></div>
+              <span style="font-family:var(--mono);color:var(--dim)">${cnt}</span>
+            </div>`).join("") || '<div style="font-size:11px;color:var(--dim)">暂无数据</div>'}
+        </div>
+      </div>
+      <div class="kpi-card neon-kpi">
+        <div>
+          <div class="kpi-label">通道遥测状态</div>
+          <div class="kpi-val" style="font-size:16px;color:${state.status?.wechat?.ok ? "#4ade80" : "#fb923c"}">${state.status?.wechat?.ok ? '<span class="live-dot"></span>:8779 在线' : ":8779 离线"}</div>
+          <div class="kpi-sub">最近帧 ${allEvs[0]?.ts ? new Date(allEvs[0].ts * 1000).toLocaleTimeString() : "—"}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="split-trace">
+      <div class="card">
+        <div class="card-head">
+          <span><span class="live-dot"></span>全息微信消息流 (${filteredEvs.length})</span>
+          <div class="row">
+            <input id="ev-q" class="input" style="width:140px;padding:4px 8px;font-size:11.5px" placeholder="搜群/发送人/正文…" value="${esc(state.eventSearch)}">
+            <button class="btn sm ${state.eventFilter === "all" ? "primary" : ""}" data-ev-filter="all">全部</button>
+            <button class="btn sm ${state.eventFilter === "dm" ? "primary" : ""}" data-ev-filter="dm">私聊</button>
+            <button class="btn sm ${state.eventFilter === "group" ? "primary" : ""}" data-ev-filter="group">群聊</button>
+            <button class="btn sm ${state.eventFilter === "active" ? "primary" : ""}" data-ev-filter="active">已触发</button>
+            <button class="btn sm" id="btn-ref-ev">刷新</button>
+          </div>
+        </div>
+        <div class="card-body">
+          <div class="ev-timeline">
+            ${filteredEvs
+              .map((e) => {
+                const isSel = selEv && selEv.id === e.id;
+                const isMine = Boolean(e.mine);
+                const act = String(e.action || "");
+                const isActive = act === "enqueue:draft" || act === "enqueue:auto" || act.startsWith("remote-cmd");
+                const isIgnored = act.includes("ignore") || act.includes("record");
+                const cleanTxt = cleanEvText(e.text) || `[${e.kind || "非文本"}]`;
+                return `
+                <div class="ev-node ${isMine ? "mine" : (isActive ? "active-pulse" : (isIgnored ? "ignored" : ""))} ${isSel ? "selected" : ""}" data-ev-id="${e.id}">
+                  <div class="row" style="justify-content:space-between;margin-bottom:3px">
+                    <div class="row" style="gap:6px">
+                      <span class="dir-pill ${isMine ? "dir-out" : "dir-in"}">${isMine ? "OUT ↗" : "IN ↙"}</span>
+                      <strong style="font-size:12px">${esc(e.chat_name || e.chat)}</strong>
+                      <span style="font-size:11px;color:var(--dim)">${isMine ? "· 我" : (e.sender_name && e.sender_name !== e.chat_name ? `· ${esc(e.sender_name)}` : "")}</span>
+                    </div>
+                    <div class="row" style="gap:6px">
+                      <span class="badge ${evActionBadge(act)}">${esc(act)}</span>
+                      <span style="font-family:var(--mono);font-size:10.5px;color:#38bdf8">${new Date((e.ts || 0) * 1000).toLocaleTimeString()}</span>
+                    </div>
+                  </div>
+                  <div style="font-size:12px;color:var(--fg);opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(cleanTxt)}</div>
+                </div>`;
+              })
+              .join("") || '<div style="color:var(--dim);padding:16px">暂无匹配的消息记录</div>'}
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <span>数据包检视器 ${selEv ? `#E${selEv.id}` : ""}</span>
+          ${selEv ? `<div class="row">
+            <button class="btn sm" id="btn-copy-ev">复制 JSON</button>
+            <button class="btn sm" id="btn-ev-to-mood" data-ev-chat="${esc(selEv.chat)}">心情雷达</button>
+            <button class="btn sm primary" id="btn-ev-sim" data-ev-chat="${esc(selEv.chat)}" data-ev-txt="${esc(cleanEvText(selEv.text))}">模拟回复</button>
+          </div>` : ""}
+        </div>
+        <div class="card-body">
+          ${selEv ? `
+            ${evPipeHtml}
+            <div class="step-flow">
+              <div class="step-node">
+                <div class="step-node-head"><span>路由元数据</span><span>${new Date((selEv.ts || 0) * 1000).toLocaleString()}</span></div>
+                <div style="font-size:12px;display:flex;flex-direction:column;gap:4px">
+                  <div><strong>会话：</strong>${esc(selEv.chat_name || "—")} <code style="font-size:11px">${esc(selEv.chat)}</code></div>
+                  <div><strong>发送者：</strong>${esc(selEv.mine ? "我 (mine=1)" : (selEv.sender_name || "—"))} <code style="font-size:11px">${esc(selEv.sender || "—")}</code></div>
+                  <div><strong>处理动作：</strong><span class="badge ${evActionBadge(selEv.action)}">${esc(selEv.action)}</span> · <strong>msg_id：</strong><code>${esc(selEv.new_msg_id || 0)}</code></div>
+                </div>
+              </div>
+              <div class="step-node">
+                <div class="step-node-head"><span>语义清洗正文</span><span>${esc(selEv.kind || "文本")}</span></div>
+                <div class="quote" style="margin-bottom:0">${esc(cleanEvText(selEv.text) || "（无文本）")}</div>
+              </div>
+              <div class="step-node">
+                <div class="step-node-head"><span>协议载荷 (JSON)</span></div>
+                <div class="code-box json-hl">${highlightJson(selEv.raw_json || "{}")}</div>
+              </div>
+            </div>` : '<div style="color:var(--dim)">点击左侧任意一条消息查看流转拓扑与协议载荷。</div>'}
+        </div>
       </div>
     </div>`;
+  bindEvents(selEv);
+}
+
+function bindRuns(selRun) {
+  document.getElementById("btn-ref-runs")?.addEventListener("click", () => refreshAll(true));
+  document.getElementById("btn-copy-run")?.addEventListener("click", async () => {
+    if (!selRun) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(selRun, null, 2));
+      toast("已复制执行 Trace JSON");
+    } catch {
+      toast("复制失败");
+    }
+  });
+  document.getElementById("run-q")?.addEventListener("input", (e) => {
+    state.runSearch = e.target.value;
+    render();
+  });
+  document.querySelectorAll("[data-run-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      state.runFilter = btn.dataset.runFilter || "all";
+      render();
+    };
+  });
+  document.querySelectorAll("[data-run-id]").forEach((row) => {
+    row.onclick = () => {
+      state.runSelectedId = Number(row.dataset.runId || 0);
+      render();
+    };
+  });
+}
+
+function bindEvents(selEv) {
   document.getElementById("btn-ref-ev")?.addEventListener("click", () => refreshAll(true));
+  document.getElementById("btn-copy-ev")?.addEventListener("click", async () => {
+    if (!selEv) return;
+    try {
+      await navigator.clipboard.writeText(selEv.raw_json || JSON.stringify(selEv, null, 2));
+      toast("已复制原始消息 JSON");
+    } catch {
+      toast("复制失败");
+    }
+  });
+  document.getElementById("ev-q")?.addEventListener("input", (e) => {
+    state.eventSearch = e.target.value;
+    render();
+  });
+  document.querySelectorAll("[data-ev-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      state.eventFilter = btn.dataset.evFilter || "all";
+      render();
+    };
+  });
+  document.querySelectorAll("[data-ev-id]").forEach((row) => {
+    row.onclick = () => {
+      state.eventSelectedId = Number(row.dataset.evId || 0);
+      render();
+    };
+  });
+  document.getElementById("btn-ev-to-mood")?.addEventListener("click", (e) => {
+    state.moodSelectedChat = e.currentTarget.dataset.evChat || "";
+    state.tab = "moods";
+    document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x.dataset.tab === "moods"));
+    refreshAll(true);
+  });
+  document.getElementById("btn-ev-sim")?.addEventListener("click", async (e) => {
+    const chat = e.currentTarget.dataset.evChat || "";
+    const text = e.currentTarget.dataset.evTxt || "";
+    if (!chat || !text) return toast("无有效文本可模拟");
+    const r = await api("/api/simulate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat, text }),
+    });
+    if (r.ok) {
+      toast("已生成模拟草稿，已切到草稿箱");
+      state.tab = "drafts";
+      document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x.dataset.tab === "drafts"));
+      refreshAll(true);
+    } else {
+      toast(r.error || "模拟失败");
+    }
+  });
 }
 
 function bindDrafts() {
   document.getElementById("btn-ref")?.addEventListener("click", () => refreshAll(true));
+  document.getElementById("draft-q")?.addEventListener("input", (e) => {
+    state.draftSearch = e.target.value;
+    render();
+  });
+  document.querySelectorAll("[data-draft-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      state.draftFilter = btn.dataset.draftFilter || "all";
+      render();
+    };
+  });
+  document.querySelectorAll("[data-copy-draft]").forEach((btn) => {
+    btn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(btn.dataset.copyDraft || "");
+        toast("已复制草稿文案");
+      } catch {
+        toast("复制失败");
+      }
+    };
+  });
+  document.querySelectorAll("[data-sim-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const k = btn.dataset.simPreset;
+      const chatEl = document.getElementById("sim-chat");
+      const txtEl = document.getElementById("sim-text");
+      if (k === "banter") {
+        chatEl.value = "test_group@chatroom";
+        txtEl.value = "周一又不想上班了，外卖还等了40分钟";
+      } else if (k === "eq") {
+        chatEl.value = "wxid_client_test";
+        txtEl.value = "这个功能今天下班前能顺便帮我加进去吗？客户明天要看";
+      } else if (k === "web") {
+        chatEl.value = "wxid_friend_test";
+        txtEl.value = "帮我查下今天武汉天气怎么样，晚上适不适合去江滩散步";
+      }
+    };
+  });
   document.getElementById("btn-sim")?.addEventListener("click", async () => {
     const chat = document.getElementById("sim-chat").value.trim();
     const text = document.getElementById("sim-text").value.trim();
@@ -695,6 +1689,90 @@ function bindPolicies() {
   });
 }
 
+function bindMoods() {
+  document.getElementById("mood-q")?.addEventListener("input", (e) => {
+    state.moodSearch = e.target.value;
+    render();
+  });
+  document.querySelectorAll("[data-mood-filter]").forEach((btn) => {
+    btn.onclick = () => {
+      state.moodFilter = btn.dataset.moodFilter || "all";
+      render();
+    };
+  });
+  document.getElementById("btn-mood-live")?.addEventListener("click", () => {
+    state.moodLive = !state.moodLive;
+    render();
+  });
+  document.getElementById("btn-mood-scan")?.addEventListener("click", async () => {
+    const r = await api("/api/moods/scan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ limit: 300 }),
+    });
+    toast(r.ok ? `已扫描 ${r.scanned} 条历史，新增 ${r.added} 条快照` : "扫描失败");
+    refreshAll(true);
+  });
+  document.querySelectorAll("[data-mood-chat]").forEach((card) => {
+    card.onclick = () => {
+      state.moodSelectedChat = card.dataset.moodChat || "";
+      refreshAll(true);
+    };
+  });
+  document.querySelectorAll("[data-mood-sub]").forEach((btn) => {
+    btn.onclick = () => {
+      state.moodSubTab = btn.dataset.moodSub || "bubbles";
+      render();
+    };
+  });
+  document.getElementById("btn-digest-llm")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = "生成中…";
+    const r = await api("/api/digest/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ days: 1, silent_days: 14, use_llm: true }),
+    });
+    if (r.ok) {
+      state.digestData = r;
+      toast("今日简报已生成");
+    } else {
+      toast(r.error || "生成失败");
+    }
+    render();
+  });
+  document.getElementById("btn-recall-go")?.addEventListener("click", async () => {
+    const q = document.getElementById("recall-q")?.value.trim() || "";
+    if (!q) return toast("请输入要回忆的关键词或问题");
+    state.recallQuery = q;
+    const btn = document.getElementById("btn-recall-go");
+    btn.disabled = true;
+    btn.textContent = "检索中…";
+    const r = await api("/api/recall", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: q, use_llm: true }),
+    });
+    state.recallResult = r;
+    render();
+  });
+  document.getElementById("btn-mood-deep")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const chat = btn.dataset.deepChat;
+    const chat_name = btn.dataset.deepName || "";
+    btn.disabled = true;
+    btn.textContent = "分析中…";
+    const r = await api("/api/moods/analyze", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat, chat_name, limit: 60, use_llm: true }),
+    });
+    toast(r.ok ? "AI 深度情绪分析已更新" : (r.error || "分析失败"));
+    refreshAll(true);
+  });
+}
+
 document.querySelectorAll(".tab").forEach((b) => {
   b.onclick = () => {
     state.tab = b.dataset.tab;
@@ -710,4 +1788,7 @@ document.getElementById("btn-bind").onclick = async () => {
 };
 
 refreshAll(true);
-setInterval(() => refreshAll(false), 10000);
+setInterval(() => {
+  if (state.tab === "moods" && !state.moodLive) return;
+  refreshAll(false);
+}, 4000);

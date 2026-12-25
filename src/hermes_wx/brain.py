@@ -4,11 +4,40 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
 import urllib.request
 from typing import Any
+
+
+_AI_OPENER_RE = re.compile(
+    r"^(?:收到您的[^，。\n]*[，。\n]\s*|很高兴为您[^，。\n]*[，。\n]\s*|作为一个[^，。\n]*[，。\n]\s*|总而言之[，,：:]\s*|值得一提的是[，,：:]\s*|说到底[，,：:]\s*|总的来说[，,：:]\s*|根据您的[^，。\n]*[，。\n]\s*)"
+)
+
+
+def humanize_wechat_reply(text: str, profile: str = "readonly") -> str:
+    """Strip common LLM/AI-slop formatting from external WeChat replies while preserving exact facts."""
+    s = (text or "").strip()
+    if not s or is_no_reply(s) or profile == "assistant":
+        return s
+
+    # Remove markdown bold/italic wrappers that never appear in real WeChat typing
+    s = re.sub(r"\*\*([^\n*]{1,60})\*\*", r"\1", s)
+    s = re.sub(r"`([^\n`]{1,40})`", r"\1", s)
+    # Collapse 3+ blank lines
+    s = re.sub(r"\n{3,}", "\n\n", s).strip()
+
+    # Strip robotic AI openers only when substantial body remains
+    m = _AI_OPENER_RE.match(s)
+    if m and len(s) - m.end() >= 4:
+        s = s[m.end() :].strip()
+
+    # Single short sentence with trailing '。' feels robotic on WeChat -> trim final '。'
+    if "\n" not in s and len(s) <= 36 and s.endswith("。") and s.count("。") == 1:
+        s = s[:-1].strip()
+    return s
 
 
 def _format_hist_line(m: dict[str, Any], sender_name: str, chat: str) -> str:
@@ -45,6 +74,7 @@ def _build_prompt(
     profile: str = "readonly",
     smart_silence: bool = True,
     persona_prompt: str = "",
+    mood_hint: str = "",
 ) -> str:
     kb_block = (
         "\n".join(
@@ -62,9 +92,15 @@ def _build_prompt(
     snd = sender_name or who
     is_group = chat.endswith("@chatroom")
     mode_hint = (
-        "当前为【主人指令模式 (assistant)】：可直接协助查询整理信息并给出执行结果。"
+        "当前为【主人指令模式 (assistant)】：可直接协助查询整理信息、联网或调用工具完成任务。"
         if profile == "assistant"
-        else "当前为【对外应答模式 (readonly)】：严禁直接向外部联系人发消息，只生成拟回复文本交由中枢审批或按策略发送。"
+        else (
+            "当前为【对外代聊模式 (readonly)】：严禁直接调用工具外发消息；只输出你准备替本人在微信里发送的口语正文。\n"
+            "【去AI味硬约束】：\n"
+            "- 禁止任何客服腔、模板开头（收到/很高兴为您/总而言之/当然可以）、Markdown加粗(**)或长篇分点说教。\n"
+            "- 像真人在手机上打字：1~2 句短句为主（每句尽量不超过25字），口语自然，多句之间可用换行分开方便拆条发送；日常短句末尾不要硬加句号「。」。\n"
+            "- 若对方在问实操问题或发了链接，可用只读工具查清后，用朋友间大白话把关键结论说清楚（3~4行内）。"
+        )
     )
     silence_rule = (
         "\n## 回复判断准则（极其重要，避免机械刷屏）\n"
@@ -83,8 +119,13 @@ def _build_prompt(
         if persona_prompt and persona_prompt.strip()
         else ""
     )
+    mood_block = (
+        f"\n\n## 实时情绪参考\n{mood_hint.strip()}"
+        if mood_hint and mood_hint.strip()
+        else ""
+    )
     return (
-        f"{system_prompt}{persona_block}\n{mode_hint}\n{silence_rule}\n\n"
+        f"{system_prompt}{persona_block}{mood_block}\n{mode_hint}\n{silence_rule}\n\n"
         f"## 当前会话\n- 场景: {scene}\n- 会话: {who}\n- 最新发言者: {snd}\n\n"
         f"## 知识库参考片段\n{kb_block}\n\n"
         f"## 最近对话上下文\n{hist_block}\n\n"
@@ -320,7 +361,7 @@ def _run_hermes_cli(
     raise RuntimeError(" ; ".join(errors) if errors else "hermes failed")
 
 
-def _run_openai_compat(prompt: str, brain_cfg: dict[str, Any]) -> dict[str, Any]:
+def _run_openai_compat(prompt: str, brain_cfg: dict[str, Any], profile: str = "readonly") -> dict[str, Any]:
     base = (brain_cfg.get("openai_base_url") or os.environ.get("OPENAI_BASE_URL") or "").rstrip("/")
     key = brain_cfg.get("openai_api_key") or os.environ.get("OPENAI_API_KEY") or ""
     model = brain_cfg.get("openai_model") or os.environ.get("OPENAI_MODEL") or "gpt-4o-mini"
@@ -330,7 +371,7 @@ def _run_openai_compat(prompt: str, brain_cfg: dict[str, Any]) -> dict[str, Any]
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.4,
+        "temperature": 0.35 if profile == "assistant" else 0.72,
     }
     t0 = time.time()
     req = urllib.request.Request(
@@ -465,6 +506,7 @@ def generate_reply(
     profile: str = "readonly",
     skills: str | None = None,
     persona_prompt: str = "",
+    mood_hint: str = "",
 ) -> dict[str, Any]:
     bcfg = cfg.get("brain") or {}
     backend = (bcfg.get("backend") or "hermes").strip().lower()
@@ -481,6 +523,7 @@ def generate_reply(
         profile=profile,
         smart_silence=smart_silence,
         persona_prompt=persona_prompt,
+        mood_hint=mood_hint,
     )
 
     try:
@@ -493,6 +536,7 @@ def generate_reply(
                     profile=profile,
                     skills_override=skills,
                 )
+                res["text"] = humanize_wechat_reply(res.get("text") or "", profile=profile)
                 return {**res, "error": ""}
             except Exception as hermes_err:
                 if bcfg.get("fallback_to_openai", True):
@@ -504,14 +548,16 @@ def generate_reply(
                     }
                     if oa_cfg["openai_base_url"] and oa_cfg["openai_api_key"] and oa_cfg["openai_model"]:
                         try:
-                            res = _run_openai_compat(prompt, oa_cfg)
+                            res = _run_openai_compat(prompt, oa_cfg, profile=profile)
                             res["backend"] = f"{res['backend']} (hermes->openai)"
+                            res["text"] = humanize_wechat_reply(res.get("text") or "", profile=profile)
                             return {**res, "error": ""}
                         except Exception as oa_err:
                             raise RuntimeError(f"hermes: {hermes_err} ; openai: {oa_err}") from oa_err
                 raise
         if backend == "openai":
-            res = _run_openai_compat(prompt, bcfg)
+            res = _run_openai_compat(prompt, bcfg, profile=profile)
+            res["text"] = humanize_wechat_reply(res.get("text") or "", profile=profile)
             return {**res, "error": ""}
         res = _run_local_fallback(merged_text, kb_hits)
         return {**res, "error": ""}

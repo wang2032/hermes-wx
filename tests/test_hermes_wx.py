@@ -20,9 +20,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from hermes_wx import brain, cli, config as cfg_mod, kb, server  # noqa: E402
-from hermes_wx.engine import AssistantEngine, split_message_chunks  # noqa: E402
+from hermes_wx.engine import AssistantEngine, split_human_bubbles, split_message_chunks  # noqa: E402
 from hermes_wx.kb_adapters.qmd_adapter import QmdKBAdapter  # noqa: E402
-from hermes_wx.kb_pipeline import memory_sync, persona_distill  # noqa: E402
+from hermes_wx.kb_pipeline import memory_sync, mood_analyzer, persona_distill, social_digest  # noqa: E402
 from hermes_wx.kb_pipeline.chunker import chunk_hierarchical  # noqa: E402
 from hermes_wx.store import Store  # noqa: E402
 from hermes_wx.wechat import WeChatClient  # noqa: E402
@@ -818,6 +818,179 @@ class HermesWxCase(unittest.TestCase):
         self.assertIn("wechat-chat-core", pol["skills"])
         self.assertIn(res["collection"], pol["kb_collections"])
         self.assertIn("笑死", pol["persona_prompt"])
+
+    def test_realtime_and_daily_mood_radar_api(self):
+        cfg = cfg_mod.load_config()
+        cfg["brain"]["backend"] = "local"
+        cfg["debounce_sec"] = 0
+        eng = AssistantEngine(cfg, store=self.store, wx=WeChatClient("http://127.0.0.1:1"))
+
+        # Even an ignored group/DM still records real-time mood snapshots
+        eng.ingest_webhook({
+            "chat": "wxid_friend_tired",
+            "chat_name": "小林",
+            "sender": "wxid_friend_tired",
+            "sender_name": "小林",
+            "msg_type": 1,
+            "new_msg_id": 8801,
+            "text": "加班到现在好累，明天还要交ddl急死了",
+        })
+        eng.ingest_webhook({
+            "chat": "wxid_friend_happy",
+            "chat_name": "阿凯",
+            "sender": "wxid_friend_happy",
+            "sender_name": "阿凯",
+            "msg_type": 1,
+            "new_msg_id": 8802,
+            "text": "哈哈哈笑死我了，周末去吃火锅太爽了",
+        })
+
+        latest = self.store.list_latest_moods()
+        self.assertEqual(len(latest), 2)
+        tired_rec = next(x for x in latest if x["chat"] == "wxid_friend_tired")
+        happy_rec = next(x for x in latest if x["chat"] == "wxid_friend_happy")
+        self.assertLess(tired_rec["valence"], 0)
+        self.assertGreaterEqual(tired_rec["stress"], 45)
+        self.assertGreater(happy_rec["valence"], 25)
+        self.assertEqual(happy_rec["mood"], "开心/松弛")
+
+        ov = self.store.mood_overview()
+        self.assertEqual(ov["active_chats"], 2)
+        self.assertGreaterEqual(ov["alert_chats"], 1)
+
+        # Prompt hint picks up stressed friend automatically
+        hint = mood_analyzer.build_mood_context_hint(self.store, "wxid_friend_tired")
+        self.assertIn("不要硬抖机灵", hint)
+
+        # HTTP /api/moods and /api/moods/analyze work cleanly
+        app_srv = ThreadingHTTPServer(("127.0.0.1", 0), server.make_handler(eng))
+        port = app_srv.server_address[1]
+        threading.Thread(target=app_srv.serve_forever, daemon=True).start()
+        self.addCleanup(app_srv.server_close)
+        self.addCleanup(app_srv.shutdown)
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/moods?chat=wxid_friend_tired", timeout=5) as r:
+            mdata = json.loads(r.read())
+        self.assertTrue(mdata["ok"])
+        self.assertEqual(len(mdata["latest"]), 2)
+        self.assertTrue(mdata["daily_series"])
+        self.assertTrue(mdata["timeline"])
+        self.assertIn("dynamics", mdata)
+
+    def test_mood_decay_dynamics_digest_drift_and_recall(self):
+        cfg = cfg_mod.load_config()
+        cfg["brain"]["backend"] = "local"
+        cfg["debounce_sec"] = 0
+        now = int(time.time())
+
+        # 1. Time decay: 48h-old stressed mood decays so it does NOT stay red alert
+        self.store.record_mood_snapshot(
+            chat="wxid_old_stress",
+            chat_name="老周",
+            mood="焦虑/承压",
+            intent="催促/同步",
+            valence=-50,
+            energy=55,
+            stress=85,
+            warmth=45,
+            ts=now - 48 * 3600,
+        )
+        old_latest = self.store.latest_mood_for_chat("wxid_old_stress")
+        self.assertIsNotNone(old_latest)
+        self.assertFalse(old_latest["is_alert"])
+        self.assertLess(old_latest["effective_stress"], 25)
+
+        # 2. Bidirectional dynamics, unanswered follow-ups, silence drift, and fuzzy recall
+        self.store.record_event({
+            "chat": "wxid_pal", "chat_name": "小陈", "sender": "wxid_pal", "sender_name": "小陈",
+            "ts": now - 600, "mine": False, "text": "笑死 周末去不去吃火锅？",
+        }, action="enqueue:draft")
+        self.store.record_event({
+            "chat": "wxid_pal", "chat_name": "小陈", "sender": "me", "sender_name": "我",
+            "ts": now - 480, "mine": True, "text": "可以呀 回头我确认下周六几点有空",
+        }, action="ignore-mine")
+        self.store.record_event({
+            "chat": "wxid_pal", "chat_name": "小陈", "sender": "wxid_pal", "sender_name": "小陈",
+            "ts": now - 120, "mine": False, "text": "好嘞 那下周去杭州出差前碰个面吗？",
+        }, action="enqueue:draft")
+
+        # Quiet friend from 20 days ago triggers drift alert
+        for k in range(3):
+            self.store.record_event({
+                "chat": "wxid_quiet", "chat_name": "老同学阿哲", "sender": "wxid_quiet", "sender_name": "阿哲",
+                "ts": now - 20 * 86400 + k * 60, "mine": False, "text": f"最近在忙啥呀 {k}",
+            }, action="enqueue:ignore")
+
+        dyn = mood_analyzer.compute_chat_dynamics(self.store, "wxid_pal", days=14)
+        self.assertEqual(dyn["total_msgs"], 3)
+        self.assertEqual(dyn["mine_msgs"], 1)
+        self.assertEqual(dyn["other_msgs"], 2)
+        self.assertEqual(dyn["bubbles"][0]["intent"], "邀约/约局")
+        self.assertIn("幽默", dyn["radar"])
+
+        dig = social_digest.generate_daily_digest(self.store, cfg, days=3, silent_days=14, use_llm=False)
+        self.assertTrue(any(f["chat"] == "wxid_pal" and f["kind"] == "未回复询问" for f in dig["followups"]))
+        self.assertTrue(any(f["chat"] == "wxid_pal" and f["kind"] == "我方待办承诺" for f in dig["followups"]))
+        self.assertTrue(any(d["chat"] == "wxid_quiet" and d["silent_days"] >= 19.9 for d in dig["drift_alerts"]))
+
+        # Fuzzy recall via module and remote filehelper command
+        rec = social_digest.answer_recall_query(self.store, cfg, "谁说过杭州出差", use_llm=False)
+        self.assertTrue(rec["hits"])
+        self.assertIn("小陈", rec["answer"])
+
+        sent_fc = []
+
+        class DummyWx:
+            def send_text(self, chat, text, via="core", dry=False):
+                sent_fc.append((chat, text))
+                return {"ok": True}
+
+        eng = AssistantEngine(cfg, store=self.store, wx=DummyWx())  # type: ignore[arg-type]
+        r_dig = eng.ingest_webhook({"chat": "filehelper", "mine": True, "msg_type": 1, "new_msg_id": 9910, "text": "今日简报"})
+        r_rec = eng.ingest_webhook({"chat": "filehelper", "mine": True, "msg_type": 1, "new_msg_id": 9911, "text": "谁说过 杭州出差"})
+        self.assertEqual(r_dig["action"], "remote-cmd:digest")
+        self.assertTrue(r_rec["action"].startswith("remote-cmd:recall:"))
+        self.assertTrue(any("未回复询问" in txt or "活跃会话" in txt for _, txt in sent_fc))
+        self.assertTrue(any("杭州出差" in txt for _, txt in sent_fc))
+
+        # WeChat XML quote-reply (type=57) extracts <title>, while <sysmsg> and <emoji> XML are ignored cleanly
+        self.assertEqual(
+            mood_analyzer.clean_wechat_text('<?xml version="1.0"?><msg><appmsg><title>周三能来打球吗</title><type>57</type></appmsg></msg>'),
+            "周三能来打球吗",
+        )
+        self.assertEqual(mood_analyzer.clean_wechat_text('<sysmsg type="sysmsgtemplate"><plain/></sysmsg>'), "")
+        self.assertEqual(mood_analyzer.clean_wechat_text('<msg><emoji md5="abc" /></msg>'), "[表情包]")
+
+    def test_humanize_reply_and_human_bubble_splitting(self):
+        # Strips robotic AI openers, markdown bold, and trailing '。' on short casual replies
+        self.assertEqual(
+            brain.humanize_wechat_reply("很高兴为您服务，**明天**下午三点可以。"),
+            "明天下午三点可以",
+        )
+        self.assertEqual(brain.humanize_wechat_reply("收到，今天加班辛苦啦。"), "收到，今天加班辛苦啦")
+        self.assertEqual(brain.humanize_wechat_reply("收到"), "收到")
+        # Assistant profile keeps structured markdown intact
+        self.assertEqual(brain.humanize_wechat_reply("**汇总**：一共3条", profile="assistant"), "**汇总**：一共3条")
+
+        # Splits multi-line casual text into <=3 short WeChat bubbles
+        bubbles = split_human_bubbles("哈哈笑死我了。\n这个点还没睡啊？\n快去休息吧。", max_bubbles=3)
+        self.assertEqual(bubbles, ["哈哈笑死我了", "这个点还没睡啊？", "快去休息吧"])
+
+        sent = []
+
+        class DummyWx:
+            def send_text(self, chat, text, via="core", dry=False):
+                sent.append((chat, text, dry))
+                return {"ok": True}
+
+        cfg = cfg_mod.load_config()
+        cfg["send_mode"] = "human"
+        cfg["human_typing_delay"] = False
+        eng = AssistantEngine(cfg, store=self.store, wx=DummyWx())  # type: ignore[arg-type]
+        res = eng._send_outbound("wxid_pal", "刚忙完\n一会儿发你看看", dry=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(sent), 2)
+        self.assertEqual([x[1] for x in sent], ["刚忙完", "一会儿发你看看"])
 
 
 if __name__ == "__main__":

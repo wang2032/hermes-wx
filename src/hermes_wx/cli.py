@@ -14,7 +14,7 @@ import webbrowser
 
 from . import brain, config as _cfg, kb, server
 from .engine import AssistantEngine
-from .kb_pipeline import memory_sync, persona_distill
+from .kb_pipeline import memory_sync, mood_analyzer, persona_distill, social_digest
 from .store import Store
 from .wechat import WeChatClient
 
@@ -208,6 +208,27 @@ def main(argv: list[str] | None = None) -> int:
     s_pd.add_argument("--no-llm", action="store_true", help="仅使用本地统计指纹做确定性蒸馏")
     per_sub.add_parser("list", help="列出已蒸馏的专属人设 KB 与 Skill")
 
+    s_md = sub.add_parser("mood", help="实时与每日情绪动态观察")
+    md_sub = s_md.add_subparsers(dest="md_cmd")
+    md_sub.add_parser("list", help="查看各会话最新情绪状态与今日概览")
+    s_mda = md_sub.add_parser("analyze", help="对指定会话运行深度情绪与关系分析")
+    s_mda.add_argument("chat")
+    s_mda.add_argument("--limit", type=int, default=60)
+    s_mda.add_argument("--no-llm", action="store_true")
+    s_mds = md_sub.add_parser("scan", help="从历史入站事件补齐情绪快照")
+    s_mds.add_argument("--limit", type=int, default=200)
+
+    s_dig = sub.add_parser("digest", help="生成今日社交简报、待跟进事项与断联预警")
+    s_dig.add_argument("--days", type=int, default=1)
+    s_dig.add_argument("--silent-days", type=int, default=14)
+    s_dig.add_argument("--push", action="store_true", help="推送到 filehelper")
+    s_dig.add_argument("--no-llm", action="store_true")
+
+    s_rec = sub.add_parser("recall", help="模糊回忆聊天记录（谁说过XX？）")
+    s_rec.add_argument("query")
+    s_rec.add_argument("--chat", default="")
+    s_rec.add_argument("--no-llm", action="store_true")
+
     s_dr = sub.add_parser("drafts", help="查看待审批草稿")
     s_dr.add_argument("--status", default="pending")
 
@@ -360,6 +381,35 @@ def main(argv: list[str] | None = None) -> int:
         if a.per_cmd == "list":
             print(json.dumps(persona_distill.list_distilled_personas(), ensure_ascii=False, indent=2))
             return 0
+
+    if a.cmd == "mood":
+        if a.md_cmd == "list":
+            print(json.dumps({"overview": store.mood_overview(), "latest": store.list_latest_moods()}, ensure_ascii=False, indent=2))
+            return 0
+        if a.md_cmd == "scan":
+            print(json.dumps(mood_analyzer.scan_recent_events_mood(store, limit=a.limit), ensure_ascii=False, indent=2))
+            return 0
+        if a.md_cmd == "analyze":
+            wx = WeChatClient(cfg["sendapi_url"], cfg.get("sendapi_token") or "")
+            res = mood_analyzer.analyze_chat_mood_deep(store, cfg, wx, a.chat, limit=a.limit, use_llm=not a.no_llm)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok") else 1
+
+    if a.cmd == "digest":
+        res = social_digest.generate_daily_digest(
+            store, cfg, days=a.days, silent_days=a.silent_days, use_llm=not a.no_llm
+        )
+        if a.push:
+            wx = WeChatClient(cfg["sendapi_url"], cfg.get("sendapi_token") or "")
+            target = (cfg.get("control_chats") or ["filehelper"])[0]
+            res["push"] = wx.send_text(target, res["brief_markdown"][:1600], via="core", dry=False)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    if a.cmd == "recall":
+        res = social_digest.answer_recall_query(store, cfg, a.query, chat=a.chat, use_llm=not a.no_llm)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
 
     if a.cmd == "drafts":
         print(json.dumps(store.list_drafts(status=a.status), ensure_ascii=False, indent=2))

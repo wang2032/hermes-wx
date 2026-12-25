@@ -9,7 +9,7 @@ from typing import Any
 
 from . import brain, config as _cfg, kb
 from .engine import AssistantEngine, verify_signature
-from .kb_pipeline import memory_sync, persona_distill
+from .kb_pipeline import memory_sync, mood_analyzer, persona_distill, social_digest
 
 UI_DIR = pathlib.Path(__file__).resolve().parent / "ui"
 
@@ -149,6 +149,34 @@ def make_handler(engine: AssistantEngine):
                 })
             if path == "/api/friends":
                 return self._json(engine.wx.friends(kind=qs.get("kind") or "all", q=qs.get("q") or "", limit=100))
+            if path == "/api/moods":
+                day = (qs.get("day") or "").strip()
+                chat = (qs.get("chat") or "").strip()
+                days = int(qs.get("days") or 7)
+                latest = store.list_latest_moods(day=day, limit=60)
+                if not latest and store.stats().get("events", 0) > 0 and qs.get("autoscanned") != "0":
+                    mood_analyzer.scan_recent_events_mood(store, limit=200)
+                    latest = store.list_latest_moods(day=day, limit=60)
+                sel_chat = chat or (latest[0]["chat"] if latest else "")
+                return self._json({
+                    "ok": True,
+                    "day": day or store.mood_overview(day=day)["day"],
+                    "selected_chat": sel_chat,
+                    "overview": store.mood_overview(day=day),
+                    "latest": latest,
+                    "timeline": store.list_mood_timeline(chat=sel_chat, days=days, limit=80),
+                    "daily_series": store.list_daily_mood_series(chat=sel_chat, days=days),
+                    "dynamics": mood_analyzer.compute_chat_dynamics(store, sel_chat, days=max(days, 14)) if sel_chat else None,
+                })
+            if path == "/api/digest":
+                day = (qs.get("day") or "").strip()
+                days = int(qs.get("days") or 3)
+                silent_days = int(qs.get("silent_days") or 14)
+                return self._json(
+                    social_digest.generate_daily_digest(
+                        store, cfg, day=day, days=days, silent_days=silent_days, use_llm=False
+                    )
+                )
             return self._json({"ok": False, "error": "Not found"}, 404)
 
         def do_DELETE(self):
@@ -322,6 +350,59 @@ def make_handler(engine: AssistantEngine):
                         use_llm=bool(body.get("use_llm", True)),
                     )
                     return self._json(res, 200 if res.get("ok") else 400)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/moods/scan":
+                limit = int(body.get("limit") or 200)
+                return self._json(mood_analyzer.scan_recent_events_mood(store, limit=limit))
+
+            if path == "/api/moods/analyze":
+                chat = (body.get("chat") or "").strip()
+                if not chat:
+                    return self._json({"ok": False, "error": "缺 chat"}, 400)
+                try:
+                    res = mood_analyzer.analyze_chat_mood_deep(
+                        store=store,
+                        cfg=cfg,
+                        wx=engine.wx,
+                        chat=chat,
+                        chat_name=(body.get("chat_name") or "").strip(),
+                        limit=int(body.get("limit") or 60),
+                        use_llm=bool(body.get("use_llm", True)),
+                    )
+                    return self._json(res, 200 if res.get("ok") else 400)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/digest/generate":
+                try:
+                    res = social_digest.generate_daily_digest(
+                        store=store,
+                        cfg=cfg,
+                        day=(body.get("day") or "").strip(),
+                        days=int(body.get("days") or 1),
+                        silent_days=int(body.get("silent_days") or 14),
+                        use_llm=bool(body.get("use_llm", True)),
+                    )
+                    return self._json(res)
+                except Exception as e:
+                    return self._json({"ok": False, "error": str(e)}, 400)
+
+            if path == "/api/recall":
+                q = (body.get("query") or body.get("q") or "").strip()
+                if not q:
+                    return self._json({"ok": False, "error": "缺 query"}, 400)
+                try:
+                    res = social_digest.answer_recall_query(
+                        store=store,
+                        cfg=cfg,
+                        query=q,
+                        chat=(body.get("chat") or "").strip(),
+                        limit=int(body.get("limit") or 20),
+                        use_llm=bool(body.get("use_llm", True)),
+                    )
+                    return self._json(res)
                 except Exception as e:
                     return self._json({"ok": False, "error": str(e)}, 400)
 
