@@ -10,6 +10,15 @@
 
 ---
 
+## 项目设计文档
+
+- **系统总览与双核架构**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **知识库详细设计（静态文档 + 动态记忆 + 命名空间隔离）**：[`docs/KNOWLEDGE_BASE.md`](docs/KNOWLEDGE_BASE.md)
+- **Hermes Harness 详细设计（双模式 + 工具挂载 + 审批与主动任务）**：[`docs/HARNESS.md`](docs/HARNESS.md)
+- **分阶段开发排期与路线图**：[`docs/ROADMAP.md`](docs/ROADMAP.md)
+
+---
+
 ## 快速启动
 
 ### 1. 确保微信通道 `:8779` 已启动
